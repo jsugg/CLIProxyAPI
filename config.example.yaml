@@ -1382,6 +1382,11 @@ observability:
     # Record proxy request/response logs. Management requests are excluded.
     request-log: false
 
+    # With request-log enabled, capture authenticated exchanges before forwarding
+    # and reject new requests below this much free disk (MiB). Zero disables.
+    # Completed captures require an external archive to reclaim disk space.
+    request-capture-min-free-mb: 0
+
   usage:
     # When false, disable in-memory usage statistics aggregation
     usage-statistics-enabled: false

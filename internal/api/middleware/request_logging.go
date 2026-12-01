@@ -75,20 +75,67 @@ func RequestLoggingMiddleware(logger logging.RequestLogger) gin.HandlerFunc {
 		c.Writer = wrapper
 		attachRequestLogSources(c, logger, loggerEnabled && hasMatchedRoute)
 		deferredCapture := attachDeferredRequestBodyCapture(c.Request, logger, requestInfo, false, false)
-		if captureBody {
+		fileLogger, _ := logger.(*logging.FileRequestLogger)
+		var reserve int64
+		if fileLogger != nil && loggerEnabled && hasMatchedRoute {
+			reserve = fileLogger.CaptureMinFreeMB()
+		}
+		if captureBody || reserve > 0 {
 			c.Set(authenticatedRequestBodyCapturerContextKey, func() {
-				if deferredCapture != nil && deferredCapture.bytesRead == 0 {
-					c.Request.Body = deferredCapture.body
-					requestInfo.deferredBodyCapture = nil
-					deferredCapture.Cleanup()
-					deferredCapture = nil
-				}
-				if errCapture := captureRequestInfoBody(c, requestInfo); errCapture != nil {
-					var maxBytesErr *http.MaxBytesError
-					if errors.As(errCapture, &maxBytesErr) {
-						c.Header("Connection", "close")
-						c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{"error": errCapture.Error()})
+				if reserve > 0 {
+					if err := fileLogger.CheckCaptureSpace(reserve + 1024); err != nil {
+						wrapper.rejectCapture(c, err)
+						return
 					}
+				}
+				if captureBody {
+					requestInfo.captureRawBody = reserve > 0
+					if deferredCapture != nil && deferredCapture.bytesRead == 0 {
+						c.Request.Body = deferredCapture.body
+						requestInfo.deferredBodyCapture = nil
+						deferredCapture.Cleanup()
+						deferredCapture = nil
+					}
+					if errCapture := captureRequestInfoBody(c, requestInfo); errCapture != nil {
+						var maxBytesErr *http.MaxBytesError
+						if errors.As(errCapture, &maxBytesErr) {
+							c.Header("Connection", "close")
+							c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{"error": errCapture.Error()})
+						}
+						if c.IsAborted() {
+							return
+						}
+						if reserve > 0 {
+							c.Header("Connection", "close")
+							c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "request body could not be captured"})
+							return
+						}
+					}
+				}
+				if reserve <= 0 {
+					return
+				}
+				if isResponsesWebsocketUpgrade(c.Request) {
+					source, err := fileLogger.StartDurableWebsocket(requestInfo.URL, requestInfo.Method, requestInfo.Headers, requestInfo.RequestID, requestInfo.Timestamp)
+					if err != nil {
+						wrapper.rejectCapture(c, err)
+						return
+					}
+					if old := wrapper.extractWebsocketTimelineSource(c); old != nil {
+						if err := old.Cleanup(); err != nil {
+							log.WithError(err).Warn("failed to clean up unused websocket capture")
+						}
+					}
+					c.Set(logging.WebsocketTimelineSourceContextKey, source)
+				} else {
+					writer, err := fileLogger.StartDurableRequest(reserve, requestInfo.URL, requestInfo.Method, requestInfo.Headers, requestInfo.Body, requestInfo.RequestID, requestInfo.Timestamp)
+					if err != nil {
+						wrapper.rejectCapture(c, err)
+						return
+					}
+					wrapper.durableWriter = writer
+					wrapper.streamWriter = writer
+					wrapper.isStreaming = true
 				}
 			})
 		}
@@ -106,9 +153,11 @@ func RequestLoggingMiddleware(logger logging.RequestLogger) gin.HandlerFunc {
 					}
 				}
 			}
+			if recovered != nil && wrapper.durableWriter != nil {
+				wrapper.durableWriter.MarkCaptureInterrupted("handler interrupted", 0)
+			}
 			if errFinalize := wrapper.Finalize(c); errFinalize != nil {
-				// Log error but don't interrupt the response
-				// In a real implementation, you might want to use a proper logger here
+				log.WithError(errFinalize).WithField("request_id", requestInfo.RequestID).Error("request capture finalization failed")
 			}
 			if recovered != nil {
 				panic(recovered)
@@ -455,6 +504,10 @@ func captureRequestInfoBody(c *gin.Context, info *RequestInfo) error {
 		return err
 	}
 	c.Request.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
+	if info.captureRawBody {
+		info.Body = bodyBytes
+		return nil
+	}
 	// The decoded body is bounded even when no max-request-body-bytes is configured:
 	// a small zstd body can expand to gigabytes.
 	maxBytes := c.GetInt64("maxRequestBodyBytes")

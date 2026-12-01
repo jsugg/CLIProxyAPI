@@ -133,6 +133,12 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 		cfg.LogsMaxTotalSizeMB = 0
 	}
 
+	if cfg.RequestCaptureMinFreeMB < 0 || cfg.RequestCaptureMinFreeMB > 1<<40 {
+		return nil, fmt.Errorf("request-capture-min-free-mb out of range")
+	}
+	if cfg.RequestCaptureMinFreeMB > 0 && (!cfg.RequestLog || cfg.Home.Enabled || cfg.CommercialMode) {
+		return nil, fmt.Errorf("request-capture-min-free-mb requires local request logging")
+	}
 	if cfg.ErrorLogsMaxFiles < 0 {
 		cfg.ErrorLogsMaxFiles = 10
 	}

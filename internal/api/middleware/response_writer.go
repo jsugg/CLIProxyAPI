@@ -27,12 +27,13 @@ const websocketTimelineOverrideContextKey = "WEBSOCKET_TIMELINE_OVERRIDE"
 
 // RequestInfo holds essential details of an incoming HTTP request for logging purposes.
 type RequestInfo struct {
-	URL                 string                      // URL is the request URL.
-	Method              string                      // Method is the HTTP method (e.g., GET or POST).
-	Headers             map[string][]string         // Headers contains the request headers.
-	Body                []byte                      // Body is the raw request body.
-	RequestID           string                      // RequestID is the unique identifier for the request.
-	Timestamp           time.Time                   // Timestamp is when the request was received.
+	URL                 string              // URL is the request URL.
+	Method              string              // Method is the HTTP method (e.g., GET or POST).
+	Headers             map[string][]string // Headers contains the request headers.
+	Body                []byte              // Body is the raw request body.
+	RequestID           string              // RequestID is the unique identifier for the request.
+	Timestamp           time.Time           // Timestamp is when the request was received.
+	captureRawBody      bool
 	deferredBodyCapture *deferredRequestBodyCapture // deferredBodyCapture spools large error-only request bodies.
 }
 
@@ -40,8 +41,10 @@ type RequestInfo struct {
 // It is designed to handle both standard and streaming responses, ensuring that logging operations do not block the client response.
 type ResponseWriterWrapper struct {
 	gin.ResponseWriter
-	body                *bytes.Buffer               // body is a buffer to store the response body for non-streaming responses.
-	isStreaming         bool                        // isStreaming indicates whether the response is a streaming type (e.g., text/event-stream).
+	body                *bytes.Buffer // body is a buffer to store the response body for non-streaming responses.
+	isStreaming         bool          // isStreaming indicates whether the response is a streaming type (e.g., text/event-stream).
+	durableWriter       *logging.FileStreamingLogWriter
+	suppressCapture     bool
 	streamWriter        logging.StreamingLogWriter  // streamWriter is a writer for handling streaming log entries.
 	chunkChannel        chan []byte                 // chunkChannel is a channel for asynchronously passing response chunks to the logger.
 	streamDone          chan struct{}               // streamDone signals when the streaming goroutine completes.
@@ -104,6 +107,10 @@ func (w *ResponseWriterWrapper) Write(data []byte) (int, error) {
 	// This is critical because Write() may trigger WriteHeader() internally
 	w.ensureHeadersCaptured()
 
+	if w.durableWriter != nil && !w.finalized {
+		return w.writeCapturedResponse(data)
+	}
+
 	// CRITICAL: Write to client first (zero latency)
 	n, err := w.ResponseWriter.Write(data)
 
@@ -131,6 +138,33 @@ func (w *ResponseWriterWrapper) Write(data []byte) (int, error) {
 // FlushError forwards transport errors without bypassing inner middleware.
 func (w *ResponseWriterWrapper) FlushError() error {
 	return httpwire.FlushResponse(w.ResponseWriter)
+}
+
+func (w *ResponseWriterWrapper) writeCapturedResponse(data []byte) (int, error) {
+	if err := w.durableWriter.WriteCapturedChunk(data); err != nil {
+		log.WithError(err).WithField("request_id", w.requestInfo.RequestID).Error("request capture write failed")
+		if !w.ResponseWriter.Written() {
+			w.ginContext.Abort()
+			w.ResponseWriter.WriteHeader(http.StatusServiceUnavailable)
+			w.ResponseWriter.WriteHeaderNow()
+			return 0, err
+		}
+		panic(http.ErrAbortHandler)
+	}
+	n, err := w.ResponseWriter.Write(data)
+	if err != nil || n != len(data) {
+		w.durableWriter.MarkCaptureInterrupted("downstream write failed", len(data)-n)
+	}
+	if w.firstChunkTimestamp.IsZero() && n > 0 {
+		w.firstChunkTimestamp = time.Now()
+	}
+	return n, err
+}
+
+func (w *ResponseWriterWrapper) rejectCapture(c *gin.Context, err error) {
+	log.WithError(err).WithField("request_id", w.requestInfo.RequestID).Error("request capture admission rejected")
+	w.suppressCapture = true
+	c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "request capture storage unavailable"})
 }
 
 func (w *ResponseWriterWrapper) effectiveStatusCode() int {
@@ -192,6 +226,10 @@ func (w *ResponseWriterWrapper) WriteString(data string) (int, error) {
 	w.closeConnectionIfRequestBodyUnconsumed(w.effectiveStatusCode())
 	w.ensureHeadersCaptured()
 
+	if w.durableWriter != nil && !w.finalized {
+		return w.writeCapturedResponse([]byte(data))
+	}
+
 	// CRITICAL: Write to client first (zero latency)
 	n, err := w.ResponseWriter.WriteString(data)
 
@@ -235,7 +273,7 @@ func (w *ResponseWriterWrapper) WriteHeader(statusCode int) {
 	w.isStreaming = w.detectStreaming(contentType) || w.streamWriter != nil
 
 	// If streaming, initialize streaming log writer once and refresh uncommitted status updates.
-	if !w.finalized && w.isStreaming && w.logger != nil && w.logger.IsEnabled() {
+	if !w.suppressCapture && !w.finalized && w.isStreaming && w.logger != nil && w.logger.IsEnabled() {
 		if w.streamWriter == nil {
 			if !w.panicked && isUnroutedNotFound(w.ginContext, statusCode, extractAPIResponseErrors(w.ginContext)) {
 				w.isStreaming = false
@@ -407,7 +445,7 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) error {
 	apiRequestSource := w.extractAPIRequestSource(c)
 	apiResponseSource := w.extractAPIResponseSource(c)
 	apiWebsocketTimelineSource := w.extractAPIWebsocketTimelineSource(c)
-	if (!w.logger.IsEnabled() && !forceLog) || (!w.panicked && isUnroutedNotFound(c, finalStatusCode, slicesAPIResponseError)) {
+	if w.suppressCapture || (w.durableWriter == nil && ((!w.logger.IsEnabled() && !forceLog) || (!w.panicked && isUnroutedNotFound(c, finalStatusCode, slicesAPIResponseError)))) {
 		errDiscard := w.discardStreamingLogWriter()
 		cleanupFileBodySources(websocketTimelineSource, apiRequestSource, apiResponseSource, apiWebsocketTimelineSource)
 		return errDiscard
@@ -423,6 +461,13 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) error {
 	slicesAPIResponseError = append(slicesAPIResponseError, capture.ResponseDiagnostics()...)
 
 	if w.isStreaming && w.streamWriter != nil {
+		if w.durableWriter != nil {
+			if isContextCanceled(c) {
+				w.durableWriter.MarkCaptureInterrupted("request context canceled", 0)
+			}
+			w.ensureHeadersCaptured()
+			_ = w.durableWriter.WriteStatus(finalStatusCode, w.cloneHeaders())
+		}
 		if w.chunkChannel != nil {
 			close(w.chunkChannel)
 			w.chunkChannel = nil

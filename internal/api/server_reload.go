@@ -84,6 +84,12 @@ func (s *Server) UpdateClientsContext(ctx context.Context, cfg *config.Config) b
 		}
 	}
 
+	if oldCfg == nil || oldCfg.RequestCaptureMinFreeMB != cfg.RequestCaptureMinFreeMB {
+		if setter, ok := s.requestLogger.(interface{ SetCaptureMinFreeMB(int64) }); ok {
+			setter.SetCaptureMinFreeMB(cfg.RequestCaptureMinFreeMB)
+		}
+	}
+
 	if oldCfg == nil || oldCfg.Home.Enabled != cfg.Home.Enabled {
 		if setter, ok := s.requestLogger.(interface{ SetHomeEnabled(bool) }); ok {
 			setter.SetHomeEnabled(cfg.Home.Enabled)
