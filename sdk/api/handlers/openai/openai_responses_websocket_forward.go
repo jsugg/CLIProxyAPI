@@ -474,10 +474,7 @@ func writeResponsesWebsocketTerminalError(
 		}
 	}
 
-	wrote, errClose := writer.closeWithPayload(payload)
-	if wrote && wsTimelineLog != nil {
-		wsTimelineLog.Append("response", payload, time.Now())
-	}
+	wrote, errClose := writer.closeWithPayload(payload, wsTimelineLog)
 	if errClose != nil {
 		return payload, wrote, errClose
 	}

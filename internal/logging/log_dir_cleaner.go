@@ -110,7 +110,7 @@ func enforceLogDirSizeLimit(logDir string, maxBytes int64, protectedPath string)
 			continue
 		}
 		name := entry.Name()
-		if !isLogFileName(name) {
+		if !isLogFileName(name) || isPublishedCaptureName(name) {
 			continue
 		}
 		info, errInfo := entry.Info()

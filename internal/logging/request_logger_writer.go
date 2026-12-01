@@ -65,8 +65,13 @@ func (l *FileRequestLogger) LogRequestWithOptionsAndAllSources(url, method strin
 	return l.logRequestWithSources(url, method, requestHeaders, body, statusCode, responseHeaders, response, websocketTimeline, websocketTimelineSource, apiRequest, apiRequestSource, apiResponse, apiResponseSource, apiWebsocketTimeline, apiWebsocketTimelineSource, apiResponseErrors, force, requestID, requestTimestamp, apiResponseTimestamp)
 }
 
-func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHeaders map[string][]string, body []byte, statusCode int, responseHeaders map[string][]string, response, websocketTimeline []byte, websocketTimelineSource *FileBodySource, apiRequest []byte, apiRequestSource *FileBodySource, apiResponse []byte, apiResponseSource *FileBodySource, apiWebsocketTimeline []byte, apiWebsocketTimelineSource *FileBodySource, apiResponseErrors []*interfaces.ErrorMessage, force bool, requestID string, requestTimestamp, apiResponseTimestamp time.Time) error {
-	defer cleanupFileBodySources(websocketTimelineSource, apiRequestSource, apiResponseSource, apiWebsocketTimelineSource)
+func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHeaders map[string][]string, body []byte, statusCode int, responseHeaders map[string][]string, response, websocketTimeline []byte, websocketTimelineSource *FileBodySource, apiRequest []byte, apiRequestSource *FileBodySource, apiResponse []byte, apiResponseSource *FileBodySource, apiWebsocketTimeline []byte, apiWebsocketTimelineSource *FileBodySource, apiResponseErrors []*interfaces.ErrorMessage, force bool, requestID string, requestTimestamp, apiResponseTimestamp time.Time) (errLog error) {
+	defer func() {
+		if errLog != nil && websocketTimelineSource != nil && websocketTimelineSource.captureLock != nil {
+			websocketTimelineSource.RetainFailedCapture(errLog)
+		}
+		cleanupFileBodySources(websocketTimelineSource, apiRequestSource, apiResponseSource, apiWebsocketTimelineSource)
+	}()
 
 	if !l.enabled && !force {
 		return nil
@@ -117,6 +122,31 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
 	filename := l.generateFilename(url, requestID)
 	if (force && !l.enabled) || (statusCode >= 400 && statusCode != 499) {
 		filename = l.generateErrorFilename(url, requestID)
+	}
+
+	if minimumMB := l.CaptureMinFreeMB(); minimumMB > 0 && l.IsEnabled() {
+		if err := l.CheckCaptureSpace(minimumMB); err != nil {
+			return err
+		}
+		partial, lock, err := openCaptureDirectory(l.logsDir, strings.TrimSuffix(filename, ".log"))
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if errClose := lock.Close(); errClose != nil {
+				log.WithError(errClose).Warn("failed to close capture lock")
+			}
+		}()
+		responseToWrite, decompressErr := l.decompressResponse(responseHeaders, response)
+		if err := publishCapture(l.logsDir, partial, durableCaptureFilename(filename), func(file *os.File) error {
+			return l.writeNonStreamingLog(file, url, method, requestHeaders, body, "", websocketTimeline,
+				websocketTimelineSource, apiRequest, apiRequestSource, apiResponse, apiResponseSource,
+				apiWebsocketTimeline, apiWebsocketTimelineSource, apiResponseErrors, statusCode,
+				responseHeaders, responseToWrite, decompressErr, requestTimestamp, apiResponseTimestamp)
+		}); err != nil {
+			return err
+		}
+		return os.RemoveAll(partial)
 	}
 
 	requestBodyPath, errTemp := l.writeRequestBodyTempFile(body)
@@ -416,7 +446,7 @@ func (l *FileRequestLogger) cleanupOldErrorLogs() error {
 			continue
 		}
 		name := entry.Name()
-		if !strings.HasPrefix(name, "error-") || !strings.HasSuffix(name, ".log") {
+		if !strings.HasPrefix(name, "error-") || !strings.HasSuffix(name, ".log") || isPublishedCaptureName(name) {
 			continue
 		}
 		info, errInfo := entry.Info()

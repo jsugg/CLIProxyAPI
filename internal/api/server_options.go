@@ -37,7 +37,8 @@ func defaultRequestLoggerFactory(cfg *config.Config, configPath string) logging.
 	configDir := filepath.Dir(configPath)
 	logsDir := logging.ResolveLogDirectory(cfg)
 	logger := logging.NewFileRequestLogger(cfg.RequestLog, logsDir, configDir, cfg.ErrorLogsMaxFiles)
-	logger.SetHomeEnabled(cfg != nil && cfg.Home.Enabled)
+	logger.SetHomeEnabled(cfg.Home.Enabled)
+	logger.SetCaptureMinFreeMB(cfg.RequestCaptureMinFreeMB)
 	return logger
 }
 

@@ -2,6 +2,7 @@ package logging
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,10 +14,12 @@ import (
 
 // FileBodySource stores large log sections as ordered temp-file parts.
 type FileBodySource struct {
-	mu      sync.Mutex
-	dir     string
-	paths   []string
-	cleaned bool
+	mu          sync.Mutex
+	dir         string
+	paths       []string
+	cleaned     bool
+	captureErr  error
+	captureLock *os.File
 }
 
 // NewFileBodySourceInDir creates a temp-backed source under baseDir.
@@ -151,7 +154,7 @@ func (s *FileBodySource) HasPayload() bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.paths) > 0 && !s.cleaned
+	return !s.cleaned && (len(s.paths) > 0 || s.captureErr != nil)
 }
 
 // Paths returns a copy of the ordered part paths.
@@ -166,10 +169,31 @@ func (s *FileBodySource) Paths() []string {
 	return out
 }
 
+func (s *FileBodySource) CheckCaptureSpace(minimumMB int64) error {
+	return checkCaptureSpace(s.dir, minimumMB)
+}
+
+func (s *FileBodySource) RetainFailedCapture(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.captureErr == nil {
+		s.captureErr = err
+	}
+}
+
+func (s *FileBodySource) captureError() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.captureErr
+}
+
 // WriteTo merges all ordered parts into w.
 func (s *FileBodySource) WriteTo(w io.Writer) (int64, error) {
 	if s == nil || w == nil {
 		return 0, nil
+	}
+	if err := s.captureError(); err != nil {
+		return 0, err
 	}
 	var totalWritten int64
 	paths := s.Paths()
@@ -227,6 +251,15 @@ func (s *FileBodySource) Cleanup() error {
 		s.mu.Unlock()
 		return nil
 	}
+	lock := s.captureLock
+	s.captureLock = nil
+	if s.captureErr != nil {
+		s.mu.Unlock()
+		if lock != nil {
+			return lock.Close()
+		}
+		return nil
+	}
 	paths := make([]string, len(s.paths))
 	copy(paths, s.paths)
 	dir := s.dir
@@ -244,6 +277,9 @@ func (s *FileBodySource) Cleanup() error {
 		if errRemove := os.RemoveAll(dir); errRemove != nil && firstErr == nil {
 			firstErr = errRemove
 		}
+	}
+	if lock != nil {
+		firstErr = errors.Join(firstErr, lock.Close())
 	}
 	return firstErr
 }

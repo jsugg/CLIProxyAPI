@@ -324,7 +324,7 @@ func queueResponsesWebsocketKeepAliveInterval(intervals chan time.Duration, inte
 
 // closeWithPayload writes a terminal frame, then closes. Like
 // closeForUpstreamError it drops the frame only behind a stuck writer.
-func (w *responsesWebsocketWriter) closeWithPayload(payload []byte) (bool, error) {
+func (w *responsesWebsocketWriter) closeWithPayload(payload []byte, timelines ...websocketTimelineAppender) (bool, error) {
 	if w == nil || w.conn == nil {
 		return false, nil
 	}
@@ -337,10 +337,25 @@ func (w *responsesWebsocketWriter) closeWithPayload(payload []byte) (bool, error
 	}
 	defer w.writeMu.Unlock()
 
+	var timeline websocketTimelineAppender
+	if len(timelines) > 0 {
+		timeline = timelines[0]
+	}
+	required := requiresWebsocketCapture(timeline)
+	if required {
+		timeline.Append("response", payload, time.Now())
+		if err := websocketCaptureError(timeline); err != nil {
+			_ = w.conn.Close()
+			return false, err
+		}
+	}
 	errWrite := w.conn.WriteMessage(websocket.TextMessage, payload)
 	errClose := w.conn.Close()
 	if errWrite != nil {
 		return false, errWrite
+	}
+	if timeline != nil && !required {
+		timeline.Append("response", payload, time.Now())
 	}
 	return true, errClose
 }
@@ -370,11 +385,8 @@ func (w *responsesWebsocketWriter) closeForUpstreamDisconnect(err error, wsTimel
 		closed, _ := w.closeWithoutError()
 		return closed
 	}
-	wrote, errClose := w.closeWithPayload(payload)
+	wrote, errClose := w.closeWithPayload(payload, timelineLog)
 	if wrote {
-		if timelineLog != nil {
-			timelineLog.Append("response", payload, time.Now())
-		}
 		log.Infof(
 			"responses websocket: downstream_out disconnect_error event=%s payload=%s",
 			websocketPayloadEventType(payload),
@@ -504,6 +516,25 @@ func (h *OpenAIResponsesAPIHandler) authenticateResponsesWebsocketTurn(c *gin.Co
 // response events back as JSON websocket text messages. `response.interrupt`
 // is forwarded to the current Codex upstream socket without starting a new turn.
 func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+	var requestLogEnabled, codexResponseSteering bool
+	var captureMinFreeMB int64
+	if h != nil {
+		if cfg := h.CurrentConfig(); cfg != nil {
+			requestLogEnabled = cfg.RequestLog
+			codexResponseSteering = cfg.CodexResponseSteering
+			captureMinFreeMB = cfg.RequestCaptureMinFreeMB
+		}
+	}
+	source := websocketTimelineSourceFromContext(c)
+	if requestLogEnabled && captureMinFreeMB > 0 && source == nil {
+		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "request capture storage unavailable"})
+		return
+	}
+	wsTimelineLog := newWebsocketTimelineLog(requestLogEnabled, source)
+	if requestLogEnabled {
+		wsTimelineLog.captureMinFreeMB = captureMinFreeMB
+	}
+
 	upgrader := responsesWebsocketUpgrader
 	upgrader.EnableCompression = responsesWebsocketCompressionEnabled.Load()
 	conn, err := upgrader.Upgrade(c.Writer, c.Request, websocketUpgradeHeaders(c.Request))
@@ -566,15 +597,6 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	updateKeepAlive()
 	// The reader owns the client socket so an in-flight interrupt is not stuck
 	// behind the response currently being forwarded.
-	requestLogEnabled := false
-	codexResponseSteering := false
-	if h != nil {
-		if cfg := h.CurrentConfig(); cfg != nil {
-			requestLogEnabled = cfg.RequestLog
-			codexResponseSteering = cfg.CodexResponseSteering
-		}
-	}
-	wsTimelineLog := newWebsocketTimelineLog(requestLogEnabled, websocketTimelineSourceFromContext(c))
 	localInterrupt := newResponsesLocalInterrupt()
 	// Advanced on every upstream loss: input read under an older epoch predates the loss.
 	var inputEpoch atomic.Uint64
@@ -773,6 +795,10 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		// )
 		wsTimelineLog.BeginRequest()
 		wsTimelineLog.Append("request", payload, time.Now())
+		if err := websocketCaptureError(wsTimelineLog); err != nil {
+			wsTerminateErr = err
+			return
+		}
 
 		explicitRequestModelName := strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(payload, "model").String()))
 		requestModelName := explicitRequestModelName

@@ -68,3 +68,22 @@ func writeLogFile(t *testing.T, path string, size int, modTime time.Time) {
 		t.Fatalf("set times: %v", err)
 	}
 }
+
+func TestLogCleanerPreservesPublishedCaptures(t *testing.T) {
+	dir := t.TempDir()
+	capture := filepath.Join(dir, "error-v1-messages-2026-11-30T120001_0-01234567.log")
+	writeLogFile(t, capture, 60, time.Unix(1, 0))
+	writeLogFile(t, filepath.Join(dir, "error-v1-messages-2026-11-30T120002-01234568.log"), 60, time.Unix(2, 0))
+	writeLogFile(t, filepath.Join(dir, "error-v1-messages-2026-11-30T120003-01234569.log"), 60, time.Unix(3, 0))
+
+	logger := NewFileRequestLogger(false, dir, "", 1)
+	if err := logger.cleanupOldErrorLogs(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := enforceLogDirSizeLimit(dir, 10, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(capture); err != nil {
+		t.Fatalf("published capture was removed: %v", err)
+	}
+}

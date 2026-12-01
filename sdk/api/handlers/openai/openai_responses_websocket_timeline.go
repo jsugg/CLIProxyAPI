@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +35,8 @@ type websocketTimelineLog struct {
 
 	currentPart       io.WriteCloser
 	currentPartHasLog bool
+	captureMinFreeMB  int64
+	captureErr        error
 }
 
 func newWebsocketTimelineLog(enabled bool, source *requestlogging.FileBodySource) *websocketTimelineLog {
@@ -82,8 +85,12 @@ func (l *websocketTimelineLog) BeginRequest() {
 
 func (l *websocketTimelineLog) beginRequestLocked() {
 	l.closeCurrentPart()
+	if l.captureErr != nil {
+		return
+	}
 	part, errCreate := l.source.CreatePart("request")
 	if errCreate != nil {
+		l.recordCaptureError(errCreate)
 		log.WithError(errCreate).Warn("failed to create websocket request detail log")
 		return
 	}
@@ -102,6 +109,15 @@ func (l *websocketTimelineLog) Append(eventType string, payload []byte, timestam
 		return
 	}
 	if l.source != nil {
+		if l.captureErr != nil {
+			return
+		}
+		if l.captureMinFreeMB > 0 {
+			if err := l.source.CheckCaptureSpace(l.captureMinFreeMB); err != nil {
+				l.recordCaptureError(err)
+				return
+			}
+		}
 		if l.currentPart == nil {
 			l.beginRequestLocked()
 		}
@@ -109,6 +125,7 @@ func (l *websocketTimelineLog) Append(eventType string, payload []byte, timestam
 			return
 		}
 		if errWrite := writeWebsocketTimelinePart(l.currentPart, data, l.currentPartHasLog); errWrite != nil {
+			l.recordCaptureError(errWrite)
 			log.WithError(errWrite).Warn("failed to write websocket request detail log")
 			return
 		}
@@ -128,7 +145,7 @@ func (l *websocketTimelineLog) SetContext(c *gin.Context) {
 	defer l.mu.Unlock()
 	l.closeCurrentPart()
 	if l.source != nil {
-		if l.source.HasPayload() {
+		if l.captureErr != nil || l.source.HasPayload() {
 			c.Set(requestlogging.WebsocketTimelineSourceContextKey, l.source)
 			return
 		}
@@ -165,11 +182,40 @@ func (l *websocketTimelineLog) closeCurrentPart() {
 	if l == nil || l.currentPart == nil {
 		return
 	}
+	if l.captureMinFreeMB > 0 {
+		if file, ok := l.currentPart.(*os.File); ok {
+			l.recordCaptureError(file.Sync())
+		}
+	}
 	if errClose := l.currentPart.Close(); errClose != nil {
+		l.recordCaptureError(errClose)
 		log.WithError(errClose).Warn("failed to close websocket request detail log")
 	}
 	l.currentPart = nil
 	l.currentPartHasLog = false
+}
+
+func (l *websocketTimelineLog) recordCaptureError(err error) {
+	if err == nil || l.captureMinFreeMB <= 0 || l.captureErr != nil {
+		return
+	}
+	l.captureErr = err
+	l.source.RetainFailedCapture(err)
+	log.WithError(err).Error("websocket capture failed")
+}
+
+func requiresWebsocketCapture(timeline websocketTimelineAppender) bool {
+	l, ok := timeline.(*websocketTimelineLog)
+	return ok && l.captureMinFreeMB > 0
+}
+
+func websocketCaptureError(timeline websocketTimelineAppender) error {
+	if l, ok := timeline.(*websocketTimelineLog); ok {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return l.captureErr
+	}
+	return nil
 }
 
 func writeWebsocketTimelinePart(w io.Writer, data []byte, prependNewline bool) error {
@@ -292,7 +338,8 @@ func setWebsocketBody(c *gin.Context, key string, body string) {
 }
 
 func writeResponsesWebsocketPayload(writer *responsesWebsocketWriter, wsTimelineLog websocketTimelineAppender, payload []byte, timestamp time.Time) error {
-	if wsTimelineLog != nil {
+	required := requiresWebsocketCapture(wsTimelineLog)
+	if wsTimelineLog != nil && !required {
 		wsTimelineLog.Append("response", payload, timestamp)
 	}
 	if writer == nil || writer.conn == nil {
@@ -302,6 +349,12 @@ func writeResponsesWebsocketPayload(writer *responsesWebsocketWriter, wsTimeline
 	defer writer.writeMu.Unlock()
 	if writer.closing.Load() {
 		return websocket.ErrCloseSent
+	}
+	if required {
+		wsTimelineLog.Append("response", payload, timestamp)
+		if err := websocketCaptureError(wsTimelineLog); err != nil {
+			return err
+		}
 	}
 	return writer.conn.WriteMessage(websocket.TextMessage, payload)
 }

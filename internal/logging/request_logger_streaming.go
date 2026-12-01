@@ -16,6 +16,7 @@ import (
 // It spools streaming response chunks to a temporary file to avoid retaining large responses in memory.
 // The final log file is assembled when Close is called.
 type FileStreamingLogWriter struct {
+	durable *durableCapture
 	// logsDir is the target directory for log files.
 	logsDir string
 
@@ -215,6 +216,12 @@ func (w *FileStreamingLogWriter) SetFirstChunkTimestamp(timestamp time.Time) {
 // Returns:
 //   - error: An error if closing fails, nil otherwise
 func (w *FileStreamingLogWriter) Close() error {
+	if w.durable != nil {
+		if w.responseStatus >= http.StatusBadRequest && w.responseStatus != 499 && !strings.HasPrefix(w.logFilename, "error-") && w.logFilename != "" {
+			w.logFilename = "error-" + w.logFilename
+		}
+		return w.finishDurableCapture()
+	}
 	if w.chunkChan != nil {
 		close(w.chunkChan)
 	}
@@ -305,6 +312,9 @@ func (w *FileStreamingLogWriter) asyncWriter() {
 
 func (w *FileStreamingLogWriter) writeFinalLog(logFile *os.File) error {
 	apiErrors, diagnostics := splitResponseDiagnostics(w.apiResponseErrors)
+	if w.durable != nil && w.durable.interruption != "" {
+		diagnostics = append(diagnostics, "capture interrupted: "+w.durable.interruption)
+	}
 	if errWrite := writeRequestInfoWithBody(logFile, w.url, w.method, w.requestHeaders, nil, w.requestBodyPath, w.timestamp, "http", inferUpstreamTransport(w.apiRequest, w.apiRequestSource, w.apiResponse, w.apiResponseSource, w.apiWebsocketTimeline, nil, nil), true); errWrite != nil {
 		return errWrite
 	}
