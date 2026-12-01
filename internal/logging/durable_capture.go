@@ -67,13 +67,13 @@ func (l *FileRequestLogger) StartDurableRequest(minimumMB int64, url, method str
 		}
 	}()
 	requestPath := filepath.Join(dir, "request")
-	if err := writeCapturePart(requestPath, func(file *os.File) error {
+	if err := writeCapturePart(requestPath, false, func(file *os.File) error {
 		_, err := file.Write(body)
 		return err
 	}); err != nil {
 		return nil, err
 	}
-	if err := writeCapturePart(filepath.Join(dir, "request-info"), func(file *os.File) error {
+	if err := writeCapturePart(filepath.Join(dir, "request-info"), false, func(file *os.File) error {
 		return writeRequestInfoWithBody(file, url, method, headers, nil, "", started, "http", "", false)
 	}); err != nil {
 		return nil, err
@@ -81,9 +81,6 @@ func (l *FileRequestLogger) StartDurableRequest(minimumMB int64, url, method str
 	response, err := os.OpenFile(filepath.Join(dir, "response"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return nil, err
-	}
-	if err := errors.Join(syncCaptureDirectory(dir), syncCaptureDirectory(l.logsDir)); err != nil {
-		return nil, errors.Join(err, response.Close())
 	}
 	startedCapture = true
 	return &FileStreamingLogWriter{
@@ -132,7 +129,7 @@ func (w *FileStreamingLogWriter) MarkCaptureInterrupted(cause string, undelivere
 func (w *FileStreamingLogWriter) finishDurableCapture() (errFinish error) {
 	state := w.durable
 	defer func() { errFinish = errors.Join(errFinish, state.lock.Close()) }()
-	err := errors.Join(state.err, w.responseBodyFile.Sync(), w.responseBodyFile.Close())
+	err := errors.Join(state.err, w.responseBodyFile.Close())
 	if err != nil {
 		return err
 	}
@@ -154,12 +151,9 @@ func (l *FileRequestLogger) StartDurableWebsocket(url, method string, headers ma
 	if err != nil {
 		return nil, err
 	}
-	if err := writeCapturePart(filepath.Join(dir, "request-info"), func(file *os.File) error {
+	if err := writeCapturePart(filepath.Join(dir, "request-info"), false, func(file *os.File) error {
 		return writeRequestInfoWithBody(file, url, method, headers, nil, "", started, "websocket", "", false)
 	}); err != nil {
-		return nil, errors.Join(err, lock.Close())
-	}
-	if err := errors.Join(syncCaptureDirectory(dir), syncCaptureDirectory(l.logsDir)); err != nil {
 		return nil, errors.Join(err, lock.Close())
 	}
 	return &FileBodySource{dir: dir, captureLock: lock}, nil
@@ -180,13 +174,13 @@ func openCaptureDirectory(logs, slug string) (string, *os.File, error) {
 	return dir, lock, nil
 }
 
-func writeCapturePart(path string, write func(*os.File) error) error {
+func writeCapturePart(path string, sync bool, write func(*os.File) error) error {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
 	err = write(file)
-	if err == nil {
+	if err == nil && sync {
 		err = file.Sync()
 	}
 	return errors.Join(err, file.Close())
@@ -221,10 +215,7 @@ func isPublishedCaptureName(name string) bool {
 
 func publishCapture(logs, partial, name string, write func(*os.File) error) error {
 	path := filepath.Join(partial, "complete")
-	if err := writeCapturePart(path, write); err != nil {
-		return err
-	}
-	if err := syncCaptureDirectory(partial); err != nil {
+	if err := writeCapturePart(path, true, write); err != nil {
 		return err
 	}
 	for i := 0; i <= 1000; i++ {

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -181,11 +180,6 @@ func (l *websocketTimelineLog) String() string {
 func (l *websocketTimelineLog) closeCurrentPart() {
 	if l == nil || l.currentPart == nil {
 		return
-	}
-	if l.captureMinFreeMB > 0 {
-		if file, ok := l.currentPart.(*os.File); ok {
-			l.recordCaptureError(file.Sync())
-		}
 	}
 	if errClose := l.currentPart.Close(); errClose != nil {
 		l.recordCaptureError(errClose)
