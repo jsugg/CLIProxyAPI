@@ -289,12 +289,16 @@ func parseClaudeRateLimitResetWithFuzz(headers http.Header, now time.Time, minFu
 		}
 	}
 
-	// 4. Fable-specific 7-day window reset (only when rejected and not an overage/Fable-only rejection)
-	if status7dOI == "rejected" && !overageOnlyRejection {
-		if raw := getHeaderCaseInsensitive(headers, "Anthropic-Ratelimit-Unified-7d_oi-Reset"); raw != "" {
-			if t, ok := parseUnixOrTimestamp(raw); ok && t.After(now) {
-				candidateDeadlines = append(candidateDeadlines, t)
-			}
+	// 4. Fable-specific 7-day window reset (only when rejected). A Fable-only rejection stays
+	// model-scoped, so its own window reset is the right deadline for that model: anything
+	// shorter only re-probes an exhausted window until it resets.
+	if status7dOI == "rejected" {
+		fableDeadline, ok := claudeFableWindowDeadline(headers, now)
+		if !ok && overageOnlyRejection {
+			fableDeadline, ok = claudeRetryAfterMatchingUnifiedReset(headers, now)
+		}
+		if ok {
+			candidateDeadlines = append(candidateDeadlines, fableDeadline)
 		}
 	}
 
@@ -360,6 +364,37 @@ func parseClaudeRateLimitResetWithFuzz(headers http.Header, now time.Time, minFu
 	}).Info("parsed Anthropic rate limit reset headers")
 
 	return &effectiveDuration
+}
+
+// claudeRetryAfterResetTolerance absorbs the rounding and transit delay between a relative
+// Retry-After and the absolute unified reset the server derived it from.
+const claudeRetryAfterResetTolerance = 5 * time.Minute
+
+func claudeFableWindowDeadline(headers http.Header, now time.Time) (time.Time, bool) {
+	t, ok := parseUnixOrTimestamp(getHeaderCaseInsensitive(headers, "Anthropic-Ratelimit-Unified-7d_oi-Reset"))
+	if !ok || !t.After(now) || t.Sub(now) > maxClaudeRateLimitWindow {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+// claudeRetryAfterMatchingUnifiedReset accepts Retry-After for a Fable-only rejection only when
+// it points at the declared unified reset, so an unrelated overage or spend-cap horizon is
+// never mistaken for the Fable window.
+func claudeRetryAfterMatchingUnifiedReset(headers http.Header, now time.Time) (time.Time, bool) {
+	rawReset := getHeaderCaseInsensitive(headers, "Anthropic-Ratelimit-Unified-Reset")
+	if rawReset == "" || claudeUnifiedResetIsOverageBillingBoundary(headers, rawReset) {
+		return time.Time{}, false
+	}
+	resetAt, okReset := parseUnixOrTimestamp(rawReset)
+	retryAt, okRetry := parseRetryAfterHeader(getHeaderCaseInsensitive(headers, "Retry-After"), now)
+	if !okReset || !okRetry || !retryAt.After(now) || retryAt.Sub(now) > maxClaudeRateLimitWindow {
+		return time.Time{}, false
+	}
+	if diff := retryAt.Sub(resetAt); diff > claudeRetryAfterResetTolerance || diff < -claudeRetryAfterResetTolerance {
+		return time.Time{}, false
+	}
+	return retryAt, true
 }
 
 func claudeUnifiedResetIsOverageBillingBoundary(headers http.Header, unifiedReset string) bool {
