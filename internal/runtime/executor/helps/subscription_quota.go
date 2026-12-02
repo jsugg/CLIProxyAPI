@@ -45,6 +45,15 @@ func (e *SubscriptionQuotaError) Error() string { return "subscription quota rea
 // FetchSubscriptionQuota is deliberately GET-only. It cannot spend reset credits
 // or generate tokens, and never follows a redirect with subscription credentials.
 func FetchSubscriptionQuota(ctx context.Context, cfg *config.Config, a *coreauth.Auth) ([]byte, error) {
+	return fetchSubscriptionUsage(ctx, cfg, a, false)
+}
+
+// FetchSubscriptionUsage includes spend data for the management quota view.
+func FetchSubscriptionUsage(ctx context.Context, cfg *config.Config, a *coreauth.Auth) ([]byte, error) {
+	return fetchSubscriptionUsage(ctx, cfg, a, true)
+}
+
+func fetchSubscriptionUsage(ctx context.Context, cfg *config.Config, a *coreauth.Auth, includeSpend bool) ([]byte, error) {
 	if a == nil || (a.Provider != "claude" && a.Provider != "codex" && a.Provider != copilot.Provider) || a.Disabled || a.Status == coreauth.StatusDisabled || a.RequiresSignIn || strings.TrimSpace(a.Attributes["api_key"]) != "" || strings.TrimSpace(a.Attributes["base_url"]) != "" {
 		return nil, errors.New("subscription quota unsupported")
 	}
@@ -60,6 +69,10 @@ func FetchSubscriptionQuota(ctx context.Context, cfg *config.Config, a *coreauth
 	}
 	target := "https://api.anthropic.com/api/oauth/usage?skip_spend=1"
 	switch a.Provider {
+	case "claude":
+		if includeSpend {
+			target = "https://api.anthropic.com/api/oauth/usage"
+		}
 	case "codex":
 		target = "https://chatgpt.com/backend-api/wham/usage"
 	case copilot.Provider:

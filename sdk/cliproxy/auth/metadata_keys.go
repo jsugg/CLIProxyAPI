@@ -1,5 +1,22 @@
 package auth
 
+import "strings"
+
+// CredentialModelPrefix resolves the public route prefix for a built-in
+// credential. An explicit empty prefix keeps the operator's bare routes.
+func CredentialModelPrefix(provider string, metadata map[string]any) string {
+	raw, present := metadata["prefix"]
+	if !present && provider == "antigravity" {
+		return provider
+	}
+	prefix, _ := raw.(string)
+	prefix = strings.Trim(strings.TrimSpace(prefix), "/")
+	if strings.Contains(prefix, "/") {
+		return ""
+	}
+	return prefix
+}
+
 // CanonicalCredentialMetadataKey returns the canonical snake_case name for
 // credential metadata keys that previously also accepted config-style aliases.
 func CanonicalCredentialMetadataKey(key string) string {

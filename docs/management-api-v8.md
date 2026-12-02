@@ -171,7 +171,7 @@ retain the corresponding business operation's fields.
 | `/server/latest-version` | GET | Get latest release information. |
 | `/requests/api-call` | POST | Make an authenticated upstream call. |
 | `/routing/cooldown/reset` | POST | Clear credential cooldown. |
-| `/routing/cooldown/refresh` | POST | Read Claude/Codex subscription quota and release only confirmed recovered quota blocks. Never spends a reset. |
+| `/routing/cooldown/refresh` | POST | Read Claude, Codex or Copilot subscription usage and release confirmed recovered quota blocks. Never spends a reset. |
 | `/routing/model-definitions/<channel>` | GET | Get model definitions. |
 | `/observability/logs` | GET, DELETE | Read or clear application logs. |
 | `/observability/logs/errors` | GET | List error-log files. |
@@ -185,6 +185,7 @@ retain the corresponding business operation's fields.
 | `/credentials/status` | PATCH | Change credential status. |
 | `/credentials/fields` | PATCH | Change credential fields. |
 | `/credentials/refresh` | POST | Refresh credentials. |
+| `/credentials/quota` | POST | Read one Claude, Codex, Copilot or Antigravity subscription by `auth_index`. Returns allowlisted usage and provider verification status. See [subscription quota recovery](subscription-quota-recovery.md). |
 | `/credentials/verify` | POST | Run an operator-triggered, account-pinned inference verification using an isolated session and minimal 1-token prompt. |
 | `/oauth/import?provider=vertex` | POST | Import a Vertex service account using a multipart `file` upload. |
 | `/oauth/auth-url?provider=<provider>` | GET, POST | Start built-in or plugin OAuth (supports `name`/`auth_index` for targeted credential recovery and optional `verify` opt-in). |
@@ -198,6 +199,11 @@ retain the corresponding business operation's fields.
 | `/plugins/store` | GET | List the plugin store (supports optional `?refresh=true` to bypass cached release checks). |
 | `/plugins/store/<id>/install` | POST | Install or update a plugin. |
 | `/plugins/<id>/quota` | GET, POST, DELETE | Read, fetch, or reset plugin quota. |
+
+For Antigravity, omitting the credential’s `prefix` publishes its discovered models under
+`antigravity/`. Set an empty prefix for bare model names or a custom prefix for an
+operator-defined namespace. The existing `force-model-prefix` setting controls whether
+bare aliases accompany a nonempty prefix. Each account advertises its own catalog.
 
 ## OAuth
 
@@ -219,7 +225,10 @@ consumption; operators may explicitly opt in by passing `verify: true` (and opti
 `verify_model`) when starting the targeted login, or trigger verification explicitly
 after adoption via `POST /v8/management/credentials/verify` (`{"name":"<file>","model":"<optional-model>"}`).
 The login response includes the authorization URL and a session `state` (plus `target_auth_id`
-when targeted). Use that state for status queries and cancellation.
+when targeted). Use that state for status queries and cancellation. Successful
+Claude, Codex, Copilot, and Antigravity sessions report the saved credential in
+`auth_id` and whether the running manager adopted it in `adopted`. Pass that
+credential to the verification endpoint to check its inference access.
 
 Callbacks accept `provider`, `state`, `code`, and `error` as GET query parameters
 or POST JSON fields. POST also accepts `redirect_url` containing the complete

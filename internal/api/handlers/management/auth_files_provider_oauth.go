@@ -152,6 +152,8 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 		}
 	}
 
+	trackOutcome := oauthSessionProviderFromContext(c) != ""
+
 	go func() {
 		if isWebUI {
 			defer stopCallbackForwarderInstance(anthropicCallbackPort, forwarder)
@@ -240,7 +242,7 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 			Storage:  tokenStorage,
 			Metadata: metadata,
 		}
-		savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "anthropic", sessionProxyURL, record, "Failed to save authentication tokens", false)
+		savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "anthropic", sessionProxyURL, record, "Failed to save authentication tokens", trackOutcome)
 		if !okSaved {
 			return
 		}
@@ -768,6 +770,8 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 		}
 	}
 
+	trackOutcome := oauthSessionProviderFromContext(c) != ""
+
 	go func() {
 		if isWebUI {
 			defer stopCallbackForwarderInstance(antigravity.CallbackPort, forwarder)
@@ -880,7 +884,7 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 			Label:    label,
 			Metadata: metadata,
 		}
-		savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "antigravity", sessionProxyURL, record, "Failed to save token to file", false)
+		savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(ctx, state, "antigravity", sessionProxyURL, record, "Failed to save token to file", trackOutcome)
 		if !okSaved {
 			return
 		}

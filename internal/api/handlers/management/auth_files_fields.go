@@ -653,7 +653,9 @@ func syncAuthFileMetadataFields(auth *coreauth.Auth, touchedRoots map[string]str
 		return
 	}
 	if _, ok := touchedRoots["prefix"]; ok {
-		if prefix, okString := auth.Metadata["prefix"].(string); okString {
+		if auth.Provider == "antigravity" {
+			auth.Prefix = coreauth.CredentialModelPrefix(auth.Provider, auth.Metadata)
+		} else if prefix, ok := auth.Metadata["prefix"].(string); ok {
 			auth.Prefix = strings.TrimSpace(prefix)
 		}
 	}

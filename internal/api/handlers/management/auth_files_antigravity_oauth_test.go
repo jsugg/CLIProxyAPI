@@ -192,6 +192,9 @@ func TestRequestAntigravityTokenSucceedsAndTrimsProjectIDWithoutProxy(t *testing
 	}
 
 	expectedFile := antigravity.CredentialFileName("healthy-proj@example.com")
+	if statusResp.AuthID != expectedFile || !statusResp.Adopted {
+		t.Fatalf("OAuth status = %+v, want adopted auth ID %q", statusResp, expectedFile)
+	}
 	if _, errStat := os.Stat(filepath.Join(authDir, expectedFile)); errStat != nil {
 		t.Fatalf("expected persisted credential file %s: %v", expectedFile, errStat)
 	}
@@ -199,6 +202,9 @@ func TestRequestAntigravityTokenSucceedsAndTrimsProjectIDWithoutProxy(t *testing
 	registered := manager.List()
 	if len(registered) != 1 {
 		t.Fatalf("expected 1 registered auth, got %d", len(registered))
+	}
+	if registered[0].Prefix != "antigravity" {
+		t.Fatalf("new Google credential route prefix = %q, want antigravity", registered[0].Prefix)
 	}
 	gotProject, _ := registered[0].Metadata["project_id"].(string)
 	if gotProject != "ag-proj-123" {

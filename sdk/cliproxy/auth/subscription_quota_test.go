@@ -556,3 +556,85 @@ func (e copilotCredQuotaStatusError) StatusCode() int            { return e.code
 func (e copilotCredQuotaStatusError) RetryAfter() *time.Duration { return e.retryAfter }
 func (e copilotCredQuotaStatusError) IsCredentialScoped() bool   { return true }
 func (e copilotCredQuotaStatusError) ErrorCode() string          { return ErrorCodeCredentialQuota }
+
+func TestCopilotEntitlementIndependentOfQuota(t *testing.T) {
+	ctx := context.Background()
+	m := NewManager(nil, nil, nil)
+	a, err := m.Register(ctx, &Auth{ID: t.Name(), Provider: "copilot", Status: StatusActive, Metadata: map[string]any{"refresh_token": "grant"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const disabled = `{"chat_enabled":false,"quota_snapshots":{"premium_interactions":{"unlimited":true}}}`
+	const enabled = `{"chat_enabled":true,"quota_snapshots":{"premium_interactions":{"unlimited":true}}}`
+	if _, err = m.ReconcileSubscriptionQuota(ctx, a, []byte(disabled)); err != nil {
+		t.Fatal(err)
+	}
+	observed, _ := m.GetByID(a.ID)
+	if blocked, _, _ := isAuthBlockedForModel(observed, "copilot/model", time.Now()); !blocked || observed.Quota.Exceeded || !SubscriptionQuotaNeedsRefresh(observed, time.Now()) {
+		t.Fatalf("disabled chat must block routing and schedule a new observation independently of quota")
+	}
+	if !isAuthBlockedByQuotaOrAuthForModel(observed, "copilot/model", time.Now()) {
+		t.Fatal("entitlement denial must also exclude session-affinity fallback")
+	}
+	if _, err = m.ReconcileSubscriptionQuota(ctx, a, []byte(enabled)); err != nil {
+		t.Fatal(err)
+	}
+	stale, _ := m.GetByID(a.ID)
+	if blocked, _, _ := isAuthBlockedForModel(stale, "copilot/model", time.Now()); !blocked {
+		t.Fatal("stale observation released disabled chat")
+	}
+	if _, err = m.ReconcileSubscriptionQuota(ctx, observed, []byte(`{"quota_snapshots":{"premium_interactions":{"unlimited":true}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	observed, _ = m.GetByID(a.ID)
+	if blocked, _, _ := isAuthBlockedForModel(observed, "copilot/model", time.Now()); !blocked {
+		t.Fatal("missing entitlement must not release disabled chat")
+	}
+	if _, err = m.ReconcileSubscriptionQuota(ctx, observed, []byte(enabled)); err != nil {
+		t.Fatal(err)
+	}
+	restored, _ := m.GetByID(a.ID)
+	if blocked, _, _ := isAuthBlockedForModel(restored, "copilot/model", time.Now()); blocked {
+		t.Fatal("restored chat must re-enable eligible seat")
+	}
+}
+
+func TestCopilotEntitlementPreservesForcedCooldown(t *testing.T) {
+	ctx := context.Background()
+	m := NewManager(nil, nil, nil)
+	until := time.Now().Add(time.Hour)
+	a, err := m.Register(ctx, &Auth{ID: t.Name(), Provider: "copilot", Metadata: map[string]any{"refresh_token": "grant", "copilot_chat_disabled": true}, Quota: QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: until}, credQuotaForceUntil: until, NextRetryAfter: until, Unavailable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered, err := m.ReconcileSubscriptionQuota(ctx, a, []byte(`{"chat_enabled":false,"quota_snapshots":{"premium_interactions":{"unlimited":true}}}`)); err != nil || recovered {
+		t.Fatalf("force cooldown cleared: recovered=%v err=%v", recovered, err)
+	}
+	current, _ := m.GetByID(a.ID)
+	if !current.Quota.Exceeded || !current.credQuotaForceUntil.Equal(until) {
+		t.Fatal("forced cooldown lost")
+	}
+}
+
+func TestCopilotEntitlementSurvivesSameGrantUpdate(t *testing.T) {
+	ctx := context.Background()
+	m := NewManager(nil, nil, nil)
+	base, err := m.Register(ctx, &Auth{ID: t.Name(), Provider: "copilot", Metadata: map[string]any{"refresh_token": "grant"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = m.ReconcileSubscriptionQuota(ctx, base, []byte(`{"chat_enabled":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := m.Update(ctx, base.Clone())
+	if err != nil || !current.CopilotChatDisabled() {
+		t.Fatalf("stale same-grant update lost denial: err=%v", err)
+	}
+	replacement := current.Clone()
+	replacement.Metadata["refresh_token"] = "replacement"
+	current, err = m.Update(ctx, replacement)
+	if err != nil || current.CopilotChatDisabled() {
+		t.Fatalf("replacement grant inherited denial: err=%v", err)
+	}
+}

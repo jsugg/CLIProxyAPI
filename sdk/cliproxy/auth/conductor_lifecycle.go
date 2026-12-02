@@ -535,6 +535,14 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	// Quota-read fencing is process-owned state, never a field supplied by
 	// token-file reloads, refresh results, or management updates.
 	auth.subscriptionQuotaRevision = existing.subscriptionQuotaRevision
+	if auth.Provider == "copilot" {
+		// Entitlement belongs to the GitHub grant and is changed by quota observations.
+		if existing.CopilotChatDisabled() && authRefreshToken(existing) == authRefreshToken(auth) && authRefreshToken(auth) != "" {
+			auth.Metadata["copilot_chat_disabled"] = true
+		} else {
+			delete(auth.Metadata, "copilot_chat_disabled")
+		}
+	}
 	if existingVersion == 0 {
 		existingVersion = 1
 	}
