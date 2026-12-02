@@ -129,6 +129,53 @@ func TestAntigravityDynamicRegistrationLifecycle(t *testing.T) {
 	}
 }
 
+func TestAntigravityTwoAccountCatalogs(t *testing.T) {
+	resetAntigravityCapabilityCache()
+	t.Cleanup(resetAntigravityCapabilityCache)
+	const shared = "gemini-3.1-flash-lite"
+	const premium = "gemini-4-carbon-high"
+	const excluded = "gemini-3-flash"
+	cfg := &config.Config{
+		OAuthModelAlias:     map[string][]config.OAuthModelAlias{"antigravity": {{Name: shared, Alias: "shared-model"}}},
+		OAuthExcludedModels: map[string][]string{"antigravity": {excluded}},
+	}
+	cfg.ForceModelPrefix = true
+	manager := coreauth.NewManager(nil, nil, nil)
+	svc := &Service{cfg: cfg, coreManager: manager}
+	for _, seat := range []struct {
+		id      string
+		premium bool
+	}{{"seat-one", false}, {"seat-two", true}} {
+		models := map[string]any{shared: map[string]any{}, excluded: map[string]any{}}
+		if seat.premium {
+			models[premium] = map[string]any{}
+		}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"models": models})
+		}))
+		t.Cleanup(server.Close)
+		auth := antigravityTestAuth(seat.id, server.URL)
+		auth.Prefix = coreauth.CredentialModelPrefix(auth.Provider, auth.Metadata)
+		auth, err := manager.Register(t.Context(), auth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(auth.ID) })
+		svc.registerModelsForAuth(t.Context(), auth)
+	}
+	svc.WaitAntigravityProbes()
+	for _, seat := range []string{"seat-one", "seat-two"} {
+		for model, want := range map[string]bool{
+			"antigravity/shared-model": true, "antigravity/" + premium: seat == "seat-two",
+			"antigravity/" + excluded: false, "shared-model": false,
+		} {
+			if got := GlobalModelRegistry().ClientSupportsModel(seat, model); got != want {
+				t.Errorf("seat %s supports %s = %v, want %v", seat, model, got, want)
+			}
+		}
+	}
+}
+
 func TestAntigravityDynamicRegistrationExclusions(t *testing.T) {
 	svc := &Service{cfg: &config.Config{OAuthExcludedModels: map[string][]string{"antigravity": {"gemini-3.1-flash-lite"}}}}
 	auth := antigravityTestAuth("excluded", "http://127.0.0.1:1")
@@ -316,8 +363,14 @@ func TestAntigravityRestartSeedsPersistedHintsBeforeProbeAndAcrossProbeFailure(t
 
 	// Before the startup probe answers, persisted hints must make the account routable immediately.
 	models := GlobalModelRegistry().GetModelsForClient(loadedAuth.ID)
-	if len(models) != 2 || !GlobalModelRegistry().ClientSupportsModel(loadedAuth.ID, "gemini-3-flash") {
-		t.Fatalf("expected persisted models to be registered before startup probe answers, got %v", models)
+	wantIDs := []string{"gemini-3-flash", "gemini-3.1-flash-lite", "antigravity/gemini-3-flash", "antigravity/gemini-3.1-flash-lite"}
+	if len(models) != len(wantIDs) {
+		t.Fatalf("got %d routes for persisted models, want %d", len(models), len(wantIDs))
+	}
+	for _, id := range wantIDs {
+		if !GlobalModelRegistry().ClientSupportsModel(loadedAuth.ID, id) {
+			t.Errorf("persisted route %q missing before startup probe answers", id)
+		}
 	}
 	var flashModel *ModelInfo
 	for _, m := range models {

@@ -8,6 +8,11 @@ sign-in are excluded. Active Copilot credentials are probed once at startup or
 credential replacement so seats that are already out of monthly quota are cooled
 before receiving traffic. Home continues to own its own routing state.
 
+An explicit GitHub `chat_enabled: false` excludes the Copilot seat from routing,
+including session affinity, even when quota is available. The hub persists that
+observation for the GitHub grant and rechecks it. An explicit `true` restores
+entitlement. An omitted field preserves the last observation.
+
 The first read is eligible one minute after the last state update, checked every
 30 seconds. Subsequent reads are at least five minutes apart. Two workers limit
 concurrency. Failures increase the interval up to 30 minutes, and an upstream
@@ -20,8 +25,21 @@ replacement, or disable operation cannot clear the newer state. Independent
 model failures, authentication failures, and forced cooldowns remain intact.
 Routing, model registry projections, and persisted cooldowns update together.
 
-The v8 dashboard's authenticated usage reads also reconcile cooldowns. Callers
-can request an explicit read with:
+The v8 dashboard reads quota for a single credential with
+`POST /v8/management/credentials/quota` and `{"auth_index":"<credential index>"}`.
+The response contains `provider`, `auth_index`, `observed_at` and `quota`.
+The hub keeps tokens server-side and returns only the fields used to display
+quota. Claude, Codex and Copilot observations also reconcile local routing.
+Antigravity reads the selected credential's Google project and returns
+`summaries`, optional subscription tiers and, when available, `server_time`.
+Google quota alone does not change routing or verify inference.
+
+The endpoint returns 409 for a replaced credential or a Home-owned pool. A
+Google verification challenge returns 403 with `error: "verification_required"`
+and an optional Google Accounts URL. Other provider errors return 502 and may
+include `upstream_status`. No upstream error body is returned.
+
+To request recovery without a display payload, use
 
 ```http
 POST /v8/management/routing/cooldown/refresh

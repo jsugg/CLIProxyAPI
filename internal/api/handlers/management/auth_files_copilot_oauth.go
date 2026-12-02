@@ -39,6 +39,8 @@ func (h *Handler) requestCopilotToken(c *gin.Context) {
 	}
 	bindOAuthSessionTarget(c, state, response)
 	ctx := PopulateAuthContext(context.Background(), c)
+	trackOutcome := oauthSessionProviderFromContext(c) != ""
+
 	go func() {
 		pollCtx, cancelPoll := context.WithCancel(ctx)
 		defer cancelPoll()
@@ -52,7 +54,7 @@ func (h *Handler) requestCopilotToken(c *gin.Context) {
 			}
 			return
 		}
-		h.commitAndCompleteBuiltinOAuthSession(ctx, state, copilot.Provider, sessionProxyURL, record, "Failed to save token to file", false)
+		h.commitAndCompleteBuiltinOAuthSession(ctx, state, copilot.Provider, sessionProxyURL, record, "Failed to save token to file", trackOutcome)
 	}()
 
 	c.JSON(http.StatusOK, response)

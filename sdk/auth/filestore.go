@@ -332,14 +332,7 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 	if p, ok := metadata["proxy_url"].(string); ok {
 		proxyURL = strings.TrimSpace(p)
 	}
-	prefix := ""
-	if rawPrefix, ok := metadata["prefix"].(string); ok {
-		trimmed := strings.TrimSpace(rawPrefix)
-		trimmed = strings.Trim(trimmed, "/")
-		if trimmed != "" && !strings.Contains(trimmed, "/") {
-			prefix = trimmed
-		}
-	}
+	prefix := cliproxyauth.CredentialModelPrefix(provider, metadata)
 	auth := &cliproxyauth.Auth{
 		ID:       id,
 		Provider: provider,

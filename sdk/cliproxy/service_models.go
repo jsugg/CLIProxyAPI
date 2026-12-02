@@ -325,21 +325,12 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 	if key == "" {
 		key = strings.ToLower(strings.TrimSpace(a.Provider))
 	}
-	staticModels := s.pluginModelsForProvider(key)
-	if provider == "copilot" {
-		// Copilot plugin routes share the account catalog's namespace and OAuth aliases.
-		models = appendDistinctModels(models, s.copilotPublicPluginModels(a, staticModels))
-		staticModels = nil
-	}
-	models = applyExcludedModels(models, excluded)
-	models = applyOAuthModelAliasForAuth(cfg, provider, authKind, a.Attributes, models)
+	models = s.publicModelsForAuth(cfg, a, key, authKind, models, excluded)
 	if ctx.Err() != nil {
 		return true
 	}
-	models = appendDistinctModels(models, applyExcludedModels(staticModels, excluded))
 	if len(models) > 0 {
-		models = applyOAuthSettingsForAuth(cfg, provider, authKind, models)
-		published = s.registerResolvedModelsForAuthFenced(a, fence, key, applyModelPrefixes(models, a.Prefix, cfg != nil && cfg.ForceModelPrefix))
+		published = s.registerResolvedModelsForAuthFenced(a, fence, key, models)
 		if strings.EqualFold(strings.TrimSpace(a.Provider), "antigravity") {
 			s.asyncProbeAntigravityCapabilities(ctx, a, key)
 		}
@@ -351,6 +342,21 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		s.asyncProbeAntigravityCapabilities(ctx, a, key)
 	}
 	return published
+}
+
+// publicModelsForAuth applies the same publication policy to initial catalogs
+// and asynchronously discovered models. Discovery remains account-specific.
+func (s *Service) publicModelsForAuth(cfg *config.Config, a *coreauth.Auth, provider, authKind string, models []*ModelInfo, excluded []string) []*ModelInfo {
+	staticModels := s.pluginModelsForProvider(provider)
+	if provider == "copilot" {
+		models = appendDistinctModels(models, s.copilotPublicPluginModels(a, staticModels))
+		staticModels = nil
+	}
+	models = applyExcludedModels(models, excluded)
+	models = applyOAuthModelAliasForAuth(cfg, provider, authKind, a.Attributes, models)
+	models = appendDistinctModels(models, applyExcludedModels(staticModels, excluded))
+	models = applyOAuthSettingsForAuth(cfg, provider, authKind, models)
+	return applyModelPrefixes(models, a.Prefix, cfg != nil && cfg.ForceModelPrefix)
 }
 
 // refreshModelRegistrationForAuth re-applies the latest model registration for

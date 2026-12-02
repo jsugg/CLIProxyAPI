@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"math"
 	"net/http"
@@ -96,18 +97,17 @@ func parseCopilotResetAt(resetUTC, resetDate string) time.Time {
 	return time.Time{}
 }
 
-func copilotQuotaStatusFromBody(body []byte) (copilotQuotaVerdict, time.Time) {
-	var payload struct {
-		QuotaResetDateUTC string `json:"quota_reset_date_utc"`
-		QuotaResetDate    string `json:"quota_reset_date"`
-		QuotaSnapshots    struct {
-			PremiumInteractions *copilotQuotaSnapshotBody `json:"premium_interactions"`
-			Chat                *copilotQuotaSnapshotBody `json:"chat"`
-		} `json:"quota_snapshots"`
-	}
-	if json.Unmarshal(body, &payload) != nil {
-		return copilotQuotaUnknown, time.Time{}
-	}
+type copilotUsage struct {
+	ChatEnabled       *bool  `json:"chat_enabled"`
+	QuotaResetDateUTC string `json:"quota_reset_date_utc"`
+	QuotaResetDate    string `json:"quota_reset_date"`
+	QuotaSnapshots    struct {
+		PremiumInteractions *copilotQuotaSnapshotBody `json:"premium_interactions"`
+		Chat                *copilotQuotaSnapshotBody `json:"chat"`
+	} `json:"quota_snapshots"`
+}
+
+func (payload *copilotUsage) quotaStatus() (copilotQuotaVerdict, time.Time) {
 	premium := payload.QuotaSnapshots.PremiumInteractions
 	chat := payload.QuotaSnapshots.Chat
 	if premium == nil {
@@ -121,6 +121,15 @@ func copilotQuotaStatusFromBody(body []byte) (copilotQuotaVerdict, time.Time) {
 		return copilotQuotaAvailable, resetAt
 	}
 	return copilotQuotaUnknown, time.Time{}
+}
+
+// CopilotChatDisabled reports an explicit denial by GitHub, independently of metered quota.
+func (a *Auth) CopilotChatDisabled() bool {
+	if a == nil || a.Provider != "copilot" {
+		return false
+	}
+	disabled, _ := a.Metadata["copilot_chat_disabled"].(bool)
+	return disabled
 }
 
 type subscriptionUsageWindow struct {
@@ -257,11 +266,7 @@ func subscriptionAvailabilityFromBody(provider string, body []byte, now time.Tim
 			}
 		}
 	}
-	if provider == "copilot" {
-		verdict, _ := copilotQuotaStatusFromBody(body)
-		result.shared = verdict == copilotQuotaAvailable
-		return result
-	}
+
 	return result
 }
 
@@ -338,6 +343,9 @@ func SubscriptionQuotaNeedsRefresh(a *Auth, now time.Time) bool {
 	if a.credQuotaForceUntil.After(now) || effectiveAuthForceUntil(a).After(now) || a.Attributes["base_url"] != "" {
 		return false
 	}
+	if a.CopilotChatDisabled() {
+		return true
+	}
 	// ChatGPT subscription usage does not describe the separate SIWC grant.
 	if a.Provider == "codex" {
 		if useSIWC, _ := parseBoolAny(a.Metadata["use_siwc"]); useSIWC {
@@ -399,8 +407,9 @@ func subscriptionCooldownSnapshotCurrent(a, base *Auth) bool {
 	return true
 }
 
-func sameSubscriptionCredentialForQuotaReconcile(a, base *Auth) bool {
-	if a == nil || base == nil || a.RegistrationEpoch != base.RegistrationEpoch {
+// SubscriptionObservationMatchesCredential checks that a provider read still refers to the same grant.
+func SubscriptionObservationMatchesCredential(a, base *Auth) bool {
+	if a == nil || base == nil || a.ID != base.ID || a.Provider != base.Provider || a.RegistrationEpoch != base.RegistrationEpoch {
 		return false
 	}
 	if a.Provider == "copilot" {
@@ -409,13 +418,29 @@ func sameSubscriptionCredentialForQuotaReconcile(a, base *Auth) bool {
 		cur := authMetadataString(a, "refresh_token")
 		return cur != "" && cur == authMetadataString(base, "refresh_token")
 	}
+	if a.Provider == "codex" && (authMetadataString(a, "account_id") != authMetadataString(base, "account_id") || authMetadataString(a, "chatgpt_account_id") != authMetadataString(base, "chatgpt_account_id")) {
+		return false
+	}
 	return a.CredentialVersion == base.CredentialVersion && !CredentialsChanged(a, base)
 }
+
+// ErrStaleSubscriptionObservation means the grant or routing state changed during the read.
+var ErrStaleSubscriptionObservation = errors.New("stale subscription observation")
 
 // ReconcileSubscriptionQuota consumes only a provider usage GET performed by the
 // host. The pre-request snapshot fences delayed responses and replacement accounts.
 // It never redeems a reset, renews credentials, or marks inference as verified.
 func (m *Manager) ReconcileSubscriptionQuota(ctx context.Context, base *Auth, body []byte) (bool, error) {
+	recovered, err := m.ReconcileCredentialQuotaObservation(ctx, base, body)
+	if errors.Is(err, ErrStaleSubscriptionObservation) {
+		return false, nil
+	}
+	return recovered, err
+}
+
+// ReconcileCredentialQuotaObservation rejects obsolete reads so a management caller
+// can discard their display data as well as their routing effects.
+func (m *Manager) ReconcileCredentialQuotaObservation(ctx context.Context, base *Auth, body []byte) (bool, error) {
 	if m == nil || base == nil || m.HomeEnabled() {
 		return false, nil
 	}
@@ -426,23 +451,71 @@ func (m *Manager) ReconcileSubscriptionQuota(ctx context.Context, base *Auth, bo
 		return false, err
 	}
 	now := time.Now()
+	var available subscriptionAvailability
+	var chatEnabled *bool
+	var exhausted bool
+	var resetAt time.Time
 	if base.Provider == "copilot" {
-		if verdict, resetAt := copilotQuotaStatusFromBody(body); verdict == copilotQuotaExhausted {
-			return false, m.applyProactiveCopilotQuotaExhausted(ctx, base, resetAt, now)
+		var usage copilotUsage
+		if json.Unmarshal(body, &usage) != nil {
+			return false, nil
 		}
-	}
-	available := subscriptionAvailabilityFromBody(base.Provider, body, now)
-	if !available.shared {
-		return false, nil
+		chatEnabled = usage.ChatEnabled
+		verdict, reset := usage.quotaStatus()
+		available.shared = verdict == copilotQuotaAvailable
+		exhausted, resetAt = verdict == copilotQuotaExhausted, reset
+	} else {
+		available = subscriptionAvailabilityFromBody(base.Provider, body, now)
 	}
 	release := m.lockAuthMutation(base.ID)
 	defer release()
 	m.mu.Lock()
 	a := m.auths[base.ID]
-	if a == nil || m.HomeEnabled() || !sameSubscriptionCredentialForQuotaReconcile(a, base) || !subscriptionCooldownSnapshotCurrent(a, base) || !SubscriptionQuotaNeedsRefresh(a, now) || ctx.Err() != nil {
+	if a == nil || m.HomeEnabled() || a.Disabled || a.Status == StatusDisabled || a.RequiresSignIn || !SubscriptionObservationMatchesCredential(a, base) || !subscriptionCooldownSnapshotCurrent(a, base) {
 		m.mu.Unlock()
-		return false, ctx.Err()
+		return false, ErrStaleSubscriptionObservation
 	}
+	if err := ctx.Err(); err != nil {
+		m.mu.Unlock()
+		return false, err
+	}
+	entitlementChanged := chatEnabled != nil && a.CopilotChatDisabled() == *chatEnabled
+	if entitlementChanged {
+		if *chatEnabled {
+			delete(a.Metadata, "copilot_chat_disabled")
+		} else {
+			a.Metadata["copilot_chat_disabled"] = true
+		}
+		a.subscriptionQuotaRevision++
+	}
+	cooled := exhausted && !hasUnauthorizedAuthFailure(a) && !m.cooldownDisabledForAuth(a) && applyProactiveCopilotQuotaExhaustedLocked(a, resetAt, now, m.currentExecutionSeq())
+	recovered := available.shared && SubscriptionQuotaNeedsRefresh(a, now) && recoverSubscriptionQuotaLocked(a, available, now)
+	if !cooled && !recovered && !entitlementChanged {
+		m.mu.Unlock()
+		return false, nil
+	}
+	a.Generation++
+	a.UpdatedAt = now
+	snapshot := a.Clone()
+	err := m.persistLocked(ctx, a)
+	m.mu.Unlock()
+	release()
+	models, epoch := registry.GetGlobalRegistry().GetModelsAndEpochForClient(base.ID)
+	projections := make([]registry.ClientModelProjection, 0, len(models))
+	for _, model := range models {
+		if model != nil {
+			projections = append(projections, m.clientModelProjectionForAuth(snapshot, model.ID, now))
+		}
+	}
+	registry.GetGlobalRegistry().ApplyClientModelProjections(base.ID, epoch, snapshot.Generation, projections)
+	if m.scheduler != nil {
+		m.scheduler.upsertAuth(snapshot)
+	}
+	m.persistCooldownStates(context.Background())
+	return recovered, err
+}
+
+func recoverSubscriptionQuotaLocked(a *Auth, available subscriptionAvailability, now time.Time) bool {
 	changed := false
 	if subscriptionCredentialFailure(a) && (a.Quota.Reason == "credential_quota" || len(a.ModelStates) == 0) {
 		applyCooldownFields(&a.Quota, QuotaState{})
@@ -472,8 +545,7 @@ func (m *Manager) ReconcileSubscriptionQuota(ctx context.Context, base *Auth, bo
 		}
 	}
 	if !changed {
-		m.mu.Unlock()
-		return false, nil
+		return false
 	}
 	updateAggregatedAvailability(a, now)
 	if !hasModelError(a, now) && !effectiveAuthForceUntil(a).After(now) && !a.credentialRetryAfter.After(now) {
@@ -481,28 +553,10 @@ func (m *Manager) ReconcileSubscriptionQuota(ctx context.Context, base *Auth, bo
 		a.StatusMessage = ""
 		a.LastError = nil
 	}
-	a.Generation++
-	a.UpdatedAt = now
-	snapshot := a.Clone()
-	err := m.persistLocked(ctx, a)
-	m.mu.Unlock()
-	release()
-	models, epoch := registry.GetGlobalRegistry().GetModelsAndEpochForClient(base.ID)
-	projections := make([]registry.ClientModelProjection, 0, len(models))
-	for _, model := range models {
-		if model != nil {
-			projections = append(projections, m.clientModelProjectionForAuth(snapshot, model.ID, now))
-		}
-	}
-	registry.GetGlobalRegistry().ApplyClientModelProjections(base.ID, epoch, snapshot.Generation, projections)
-	if m.scheduler != nil {
-		m.scheduler.upsertAuth(snapshot)
-	}
-	m.persistCooldownStates(context.Background())
-	return true, err
+	return true
 }
 
-func (m *Manager) applyProactiveCopilotQuotaExhausted(ctx context.Context, base *Auth, resetAt, now time.Time) error {
+func applyProactiveCopilotQuotaExhaustedLocked(a *Auth, resetAt, now time.Time, cooldownSeq uint64) bool {
 	next := now.Add(copilotSubscriptionQuotaFallbackDelay).Round(0)
 	if !resetAt.IsZero() {
 		delay := resetAt.Sub(now)
@@ -510,22 +564,12 @@ func (m *Manager) applyProactiveCopilotQuotaExhausted(ctx context.Context, base 
 			next = resetAt.UTC().Round(0)
 		}
 	}
-	release := m.lockAuthMutation(base.ID)
-	defer release()
-	m.mu.Lock()
-	a := m.auths[base.ID]
-	if a == nil || m.HomeEnabled() || a.Disabled || a.Status == StatusDisabled || a.RequiresSignIn || hasUnauthorizedAuthFailure(a) || m.cooldownDisabledForAuth(a) || !sameSubscriptionCredentialForQuotaReconcile(a, base) || !subscriptionCooldownSnapshotCurrent(a, base) || ctx.Err() != nil {
-		m.mu.Unlock()
-		return ctx.Err()
-	}
 	prevAuthCredActive := a.Quota.Exceeded && a.Quota.Reason == "credential_quota" && a.Quota.NextRecoverAt.After(now)
 	prevAuthCredRecoverAt := a.Quota.NextRecoverAt
 	if prevAuthCredActive && !prevAuthCredRecoverAt.Before(next) {
-		m.mu.Unlock()
-		return nil
+		return false
 	}
 	propagateCredentialQuotaToModelStatesLocked(a, nil, next, a.Quota.BackoffLevel, nil, prevAuthCredActive, prevAuthCredRecoverAt, now)
-	cooldownSeq := m.currentExecutionSeq()
 	a.Unavailable = true
 	a.Status = StatusError
 	a.StatusMessage = "quota_exceeded"
@@ -550,23 +594,5 @@ func (m *Manager) applyProactiveCopilotQuotaExhausted(ctx context.Context, base 
 		}
 	}
 	a.subscriptionQuotaRevision++
-	a.Generation++
-	a.UpdatedAt = now
-	snapshot := a.Clone()
-	err := m.persistLocked(ctx, a)
-	m.mu.Unlock()
-	release()
-	models, epoch := registry.GetGlobalRegistry().GetModelsAndEpochForClient(base.ID)
-	projections := make([]registry.ClientModelProjection, 0, len(models))
-	for _, model := range models {
-		if model != nil {
-			projections = append(projections, m.clientModelProjectionForAuth(snapshot, model.ID, now))
-		}
-	}
-	registry.GetGlobalRegistry().ApplyClientModelProjections(base.ID, epoch, snapshot.Generation, projections)
-	if m.scheduler != nil {
-		m.scheduler.upsertAuth(snapshot)
-	}
-	m.persistCooldownStates(context.Background())
-	return err
+	return true
 }

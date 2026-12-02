@@ -92,3 +92,28 @@ func TestFileTokenStoreList_DoesNotBlockColdStartWithUnproxiedNetworkRequest(t *
 		t.Fatalf("List took %v, expected < 2s (should not perform blocking network calls during file load)", elapsed)
 	}
 }
+
+func TestFileTokenStoreAntigravityNamespace(t *testing.T) {
+	for _, tt := range []struct{ title, data, want string }{
+		{"default", `{"type":"antigravity"}`, "antigravity"},
+		{"explicit bare", `{"type":"antigravity","prefix":""}`, ""},
+		{"custom", `{"type":"antigravity","prefix":"team"}`, "team"},
+		{"separately namespaced provider", `{"type":"copilot"}`, ""},
+	} {
+		t.Run(tt.title, func(t *testing.T) {
+			dir := t.TempDir()
+			store := NewFileTokenStore()
+			store.SetBaseDir(dir)
+			if err := os.WriteFile(filepath.Join(dir, "seat.json"), []byte(tt.data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			auths, err := store.List(t.Context())
+			if err != nil || len(auths) != 1 {
+				t.Fatalf("load credential: count %d, err %v", len(auths), err)
+			}
+			if auths[0].Prefix != tt.want {
+				t.Fatalf("runtime prefix %q, want %q", auths[0].Prefix, tt.want)
+			}
+		})
+	}
+}

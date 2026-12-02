@@ -178,3 +178,181 @@ func TestCopilotSubscriptionQuotaManagementAndTrustedAPICall(t *testing.T) {
 		t.Fatalf("restored refresh did not release Copilot seat: unavailable=%v quota=%+v", stored.Unavailable, stored.Quota)
 	}
 }
+
+func TestCredentialQuotaObservation(t *testing.T) {
+	for _, tc := range []struct{ provider, body, want string }{
+		{"copilot", `{"chat_enabled":false,"login":"test","secret":"sensitive","quota_snapshots":{"chat":{"unlimited":true,"secret":"sensitive"},"unrelated":{"remaining":1}}}`, `"chat_enabled":false`},
+		{"claude", `{"five_hour":null,"new_dollar_window":{"limit_dollars":10,"used_dollars":2,"remaining_dollars":8,"utilization":20,"resets_at":null,"secret":"sensitive"},"secret":"sensitive"}`, `"remaining_dollars":8`},
+		{"codex", `{"rate_limit":{"allowed":true,"primary_window":{"used_percent":26,"secret":"sensitive"}},"secret":"sensitive"}`, `"used_percent":26`},
+		{"antigravity", `{"groups":[{"buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.5,"secret":"sensitive"}]}],"secret":"sensitive"}`, `"bucketId":"gemini-weekly"`},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			m := coreauth.NewManager(nil, nil, nil)
+			a, err := m.Register(context.Background(), &coreauth.Auth{ID: t.Name(), Provider: tc.provider, Status: coreauth.StatusActive, Metadata: map[string]any{"refresh_token": "secret-grant", "access_token": "secret-inference", "expired": time.Now().Add(time.Hour).Format(time.RFC3339), "project_id": "test-project"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := NewHandlerWithoutConfigFilePath(&config.Config{}, m)
+			rt := subscriptionTransport(func(r *http.Request) (*http.Response, error) {
+				want := "Bearer secret-inference"
+				if tc.provider == "copilot" {
+					want = "Bearer secret-grant"
+				}
+				if r.Header.Get("Authorization") != want {
+					t.Fatal("wrong credential type")
+				}
+				body := tc.body
+				if r.URL.Path == "/v1internal:loadCodeAssist" {
+					body = `{"paidTier":{"id":"g1-pro-tier","secret":"sensitive"}}`
+				}
+				if tc.provider == "claude" && r.URL.RawQuery != "" {
+					t.Fatal("display usage must include spend")
+				}
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			rec := requestObservation(t, h, a.EnsureIndex(), rt)
+			if rec.Code != 200 || !strings.Contains(rec.Body.String(), tc.want) || strings.Contains(rec.Body.String(), "secret") || strings.Contains(rec.Body.String(), "sensitive") {
+				t.Fatalf("observation %d %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+func requestObservation(t *testing.T, h *Handler, idx string, rt http.RoundTripper) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest("POST", "/v8/management/credentials/quota", strings.NewReader(`{"auth_index":"`+idx+`"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), "cliproxy.roundtripper", rt))
+	h.ObserveSubscriptionQuota(c)
+	return rec
+}
+
+func TestGoogleQuotaObservationFallbacks(t *testing.T) {
+	const valid = "https://accounts.google.com/v3/signin/continue?flow=challenge"
+	const blocked = `{"error":{"details":[{"reason":"VALIDATION_REQUIRED"}]}}`
+	const partial = `{"groups":[{"buckets":[{"bucketId":"claude-weekly","remainingFraction":0.3}]}]}`
+	const gemini = `{"groups":[{"buckets":[{"bucketId":"gemini-weekly","remainingFraction":0.8}]}]}`
+	for _, tc := range []struct {
+		name     string
+		statuses []int
+		bodies   []string
+		status   int
+		want     []string
+		replace  bool
+	}{
+		{"malformed Gemini fraction tries next host", []int{200, 200}, []string{`{"groups":[{"buckets":[{"bucketId":"gemini-malformed","remainingFraction":"unknown"}]}]}`, gemini}, 200, []string{"gemini-weekly", "2026-12-02T09:00:00Z"}, false},
+		{"merge partial and stop", []int{200, 200}, []string{partial, gemini}, 200, []string{"claude-weekly", "gemini-weekly", "2026-12-02T08:00:00Z"}, false},
+		{"preserve partial despite later denial", []int{200, 403, 403}, []string{partial, blocked, blocked}, 200, []string{"claude-weekly"}, false},
+		{"empty result cannot hide verification", []int{200, 403, 403}, []string{`{"groups":[]}`, blocked, blocked}, 403, []string{"verification_required"}, false},
+		{"tier validation link", []int{403, 403, 403}, []string{blocked, blocked, blocked}, 403, []string{"verification_required", valid}, false},
+		{"provider authentication failure", []int{401, 401, 401}, []string{"private", "private", "private"}, 502, []string{`"upstream_status":401`}, false},
+		{"ignore old grant challenge", []int{403, 403, 403}, []string{blocked, blocked, blocked}, 409, []string{"credential_changed"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := coreauth.NewManager(nil, nil, nil)
+			a, err := m.Register(context.Background(), &coreauth.Auth{ID: t.Name(), Provider: "antigravity", Metadata: map[string]any{"access_token": "private", "refresh_token": "old", "expired": time.Now().Add(time.Hour).Format(time.RFC3339), "projectId": "owned-project"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := NewHandlerWithoutConfigFilePath(&config.Config{}, m)
+			calls := 0
+			rec := requestObservation(t, h, a.EnsureIndex(), subscriptionTransport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/v1internal:loadCodeAssist" {
+					return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"ineligibleTiers":[{"reasonCode":"VALIDATION_REQUIRED","validationUrl":"` + valid + `"}]}`))}, nil
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil || !strings.Contains(string(body), "owned-project") {
+					t.Fatal("missing selected credential's project")
+				}
+				if calls >= len(tc.statuses) {
+					t.Fatal("extra Google quota probe")
+				}
+				if tc.replace && calls == 0 {
+					replacement := a.Clone()
+					replacement.Metadata["access_token"] = "new"
+					if _, err := m.Update(context.Background(), replacement); err != nil {
+						t.Fatal(err)
+					}
+				}
+				i := calls
+				calls++
+				return &http.Response{StatusCode: tc.statuses[i], Header: http.Header{"Date": []string{time.Date(2026, 12, 2, 8+i, 0, 0, 0, time.UTC).Format(http.TimeFormat)}}, Body: io.NopCloser(strings.NewReader(tc.bodies[i]))}, nil
+			}))
+			if calls != len(tc.statuses) || rec.Code != tc.status || strings.Contains(rec.Body.String(), "private") || (tc.replace && strings.Contains(rec.Body.String(), valid)) {
+				t.Fatalf("calls=%d status=%d observation=%s", calls, rec.Code, rec.Body.String())
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(rec.Body.String(), w) {
+					t.Errorf("observation missing %s: %s", w, rec.Body.String())
+				}
+			}
+		})
+	}
+}
+func TestObservationURLAndDollarFieldFiltering(t *testing.T) {
+	for _, link := range []string{"http://accounts.google.com/login", "https://user@accounts.google.com/login", "https://accounts.google.com.evil.test/login", "https://accounts.google.com/login#secret"} {
+		if got := googleValidationURL(map[string]any{"validationUrl": link}); got != "" {
+			t.Errorf("accepted %q", got)
+		}
+	}
+	q, err := displaySubscriptionUsage("claude", []byte(`{"new_window":{"limit_dollars":10,"used_dollars":5,"remaining_dollars":5},"arbitrary text":{"limit_dollars":1,"used_dollars":0,"remaining_dollars":1},"invalid_value":{"limit_dollars":"secret","used_dollars":2,"remaining_dollars":3}}`))
+	if err != nil || q["new_window"] == nil || q["arbitrary text"] != nil || q["invalid_value"] != nil {
+		t.Fatalf("unexpected projected windows: %v", q)
+	}
+}
+func TestQuotaObservationHomeOwnership(t *testing.T) {
+	m := coreauth.NewManager(nil, nil, nil)
+	cfg := &config.Config{}
+	cfg.Home.Enabled = true
+	m.SetConfig(cfg)
+	h := NewHandlerWithoutConfigFilePath(cfg, m)
+	rec := requestObservation(t, h, "remote", subscriptionTransport(func(*http.Request) (*http.Response, error) { t.Fatal("Home credential read locally"); return nil, nil }))
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"managed_by":"home"`) {
+		t.Fatalf("home response %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestQuotaObservationRejectsSupersededEntitlement(t *testing.T) {
+	m := coreauth.NewManager(nil, nil, nil)
+	ctx := context.Background()
+	a, err := m.Register(ctx, &coreauth.Auth{ID: t.Name(), Provider: "copilot", Metadata: map[string]any{"refresh_token": "grant"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandlerWithoutConfigFilePath(&config.Config{}, m)
+	rec := requestObservation(t, h, a.EnsureIndex(), subscriptionTransport(func(r *http.Request) (*http.Response, error) {
+		if _, err := m.ReconcileSubscriptionQuota(ctx, a, []byte(`{"chat_enabled":false}`)); err != nil {
+			t.Fatal(err)
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"chat_enabled":true}`))}, nil
+	}))
+	if rec.Code != 409 || strings.Contains(rec.Body.String(), "chat_enabled") {
+		t.Fatalf("returned superseded entitlement: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestCredentialQuotaObservationRejectsAccountScopeChange(t *testing.T) {
+	for _, tc := range []struct{ provider, key string }{{"antigravity", "projectId"}, {"codex", "account_id"}} {
+		t.Run(tc.provider, func(t *testing.T) {
+			m := coreauth.NewManager(nil, nil, nil)
+			ctx := context.Background()
+			a, err := m.Register(ctx, &coreauth.Auth{ID: t.Name(), Provider: tc.provider, Metadata: map[string]any{"access_token": "fixture", "expired": time.Now().Add(time.Hour).Format(time.RFC3339), tc.key: "old"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := NewHandlerWithoutConfigFilePath(&config.Config{}, m)
+			rec := requestObservation(t, h, a.EnsureIndex(), subscriptionTransport(func(r *http.Request) (*http.Response, error) {
+				current := a.Clone()
+				current.Metadata[tc.key] = "new"
+				if _, err := m.Update(ctx, current); err != nil {
+					t.Fatal(err)
+				}
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"groups":[{"buckets":[{"bucketId":"gemini-old","remainingFraction":1}]}],"plan_type":"old"}`))}, nil
+			}))
+			if rec.Code != 409 {
+				t.Fatalf("returned data for previous scope: %d %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}

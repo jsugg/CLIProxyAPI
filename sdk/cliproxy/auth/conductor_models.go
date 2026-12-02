@@ -325,7 +325,7 @@ func (m *Manager) clientModelProjectionForAuth(auth *Auth, routeModel string, no
 	authDisabled := auth.Disabled || auth.Status == StatusDisabled
 	stateDisabled := state != nil && state.Status == StatusDisabled
 	terminalUnauthorized := hasUnauthorizedAuthFailure(auth)
-	openEnded := authDisabled || stateDisabled || terminalUnauthorized
+	openEnded := authDisabled || stateDisabled || terminalUnauthorized || auth.CopilotChatDisabled()
 	isSuspended := openEnded
 
 	var credQuotaUntil time.Time

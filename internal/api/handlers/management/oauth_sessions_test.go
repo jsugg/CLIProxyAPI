@@ -137,8 +137,10 @@ func TestOAuthCallbackRejectsCompletedSession(t *testing.T) {
 }
 
 type oauthStatusResponse struct {
-	Status string `json:"status"`
-	Error  string `json:"error"`
+	AuthID  string `json:"auth_id"`
+	Adopted bool   `json:"adopted"`
+	Status  string `json:"status"`
+	Error   string `json:"error"`
 }
 
 func performOAuthStatusRequest(t *testing.T, router http.Handler, state string) oauthStatusResponse {

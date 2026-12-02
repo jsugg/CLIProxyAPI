@@ -251,14 +251,7 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 		proxyURL = p
 	}
 
-	prefix := ""
-	if rawPrefix, ok := metadata["prefix"].(string); ok {
-		trimmed := strings.TrimSpace(rawPrefix)
-		trimmed = strings.Trim(trimmed, "/")
-		if trimmed != "" && !strings.Contains(trimmed, "/") {
-			prefix = trimmed
-		}
-	}
+	prefix := coreauth.CredentialModelPrefix(provider, metadata)
 
 	disabled, _ := metadata["disabled"].(bool)
 	status := coreauth.StatusActive

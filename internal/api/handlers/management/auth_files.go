@@ -815,6 +815,14 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		if !auth.NextRefreshAfter.IsZero() && auth.NextRefreshAfter.After(nowUTC) {
 			entry["next_refresh_after"] = auth.NextRefreshAfter.UTC().Format(time.RFC3339)
 		}
+		if auth.CopilotChatDisabled() {
+			entry["chat_enabled"] = false
+			entry["unavailable"] = true
+			if !auth.Disabled && !auth.RequiresSignIn {
+				entry["status"] = coreauth.StatusError
+				statusMessage = "Copilot chat entitlement is disabled"
+			}
+		}
 		entry["requires_sign_in"] = auth.RequiresSignIn
 		if statusMessage != "" {
 			entry["status_message"] = coreauth.SanitizeRenewalMessage(statusMessage)
