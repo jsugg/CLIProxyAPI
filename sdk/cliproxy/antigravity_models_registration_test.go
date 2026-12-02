@@ -363,8 +363,14 @@ func TestAntigravityRestartSeedsPersistedHintsBeforeProbeAndAcrossProbeFailure(t
 
 	// Before the startup probe answers, persisted hints must make the account routable immediately.
 	models := GlobalModelRegistry().GetModelsForClient(loadedAuth.ID)
-	if len(models) != 2 || !GlobalModelRegistry().ClientSupportsModel(loadedAuth.ID, "gemini-3-flash") {
-		t.Fatalf("expected persisted models to be registered before startup probe answers, got %v", models)
+	wantIDs := []string{"gemini-3-flash", "gemini-3.1-flash-lite", "antigravity/gemini-3-flash", "antigravity/gemini-3.1-flash-lite"}
+	if len(models) != len(wantIDs) {
+		t.Fatalf("got %d routes for persisted models, want %d", len(models), len(wantIDs))
+	}
+	for _, id := range wantIDs {
+		if !GlobalModelRegistry().ClientSupportsModel(loadedAuth.ID, id) {
+			t.Errorf("persisted route %q missing before startup probe answers", id)
+		}
 	}
 	var flashModel *ModelInfo
 	for _, m := range models {
