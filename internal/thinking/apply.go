@@ -775,19 +775,7 @@ func RequestedAntigravityThinkingLevel(body []byte, provider, model string) Thin
 			config = ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(suffix.RawSuffix)}
 		}
 	} else {
-		switch provider {
-		case "openai":
-			config = extractAntigravityOpenAIThinking(body)
-		case "interactions":
-			config = extractAntigravityInteractionsThinking(body)
-		default:
-			config = extractThinkingConfigForUsage(body, provider)
-			if !hasThinkingConfig(config) && (provider == "gemini" || provider == "antigravity") {
-				config = extractGeminiConfigFromGetter(func(path string) ojson.Result {
-					return ojson.GetBytesNoCopy(body, strings.Replace(path, ".thinkingConfig.", ".thinking_config.", 1))
-				}, provider)
-			}
-		}
+		config = requestedAntigravityBodyThinking(body, provider)
 	}
 	switch config.Mode {
 	case ModeLevel:
@@ -802,6 +790,29 @@ func RequestedAntigravityThinkingLevel(body []byte, provider, model string) Thin
 		}
 	}
 	return ""
+}
+
+// HasRequestedAntigravityThinking reports whether the request body sets any
+// thinking option, including none, auto, or a budget.
+func HasRequestedAntigravityThinking(body []byte, provider string) bool {
+	return hasThinkingConfig(requestedAntigravityBodyThinking(body, strings.ToLower(strings.TrimSpace(provider))))
+}
+
+func requestedAntigravityBodyThinking(body []byte, provider string) ThinkingConfig {
+	switch provider {
+	case "openai":
+		return extractAntigravityOpenAIThinking(body)
+	case "interactions":
+		return extractAntigravityInteractionsThinking(body)
+	default:
+		config := extractThinkingConfigForUsage(body, provider)
+		if !hasThinkingConfig(config) && (provider == "gemini" || provider == "antigravity") {
+			config = extractGeminiConfigFromGetter(func(path string) ojson.Result {
+				return ojson.GetBytesNoCopy(body, strings.Replace(path, ".thinkingConfig.", ".thinking_config.", 1))
+			}, provider)
+		}
+		return config
+	}
 }
 
 // ExtractReasoningEffort returns the source request's thinking setting as a

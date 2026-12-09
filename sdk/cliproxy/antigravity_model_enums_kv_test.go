@@ -129,7 +129,7 @@ func TestAntigravityModelEnumLocalKVRestart(t *testing.T) {
 		t.Fatalf("warm KV startup made %d upstream calls, want 1 total", calls.Load())
 	}
 	loaded.Metadata["disable_cooling"] = true
-	req := cliproxyexecutor.Request{Model: "gemini-3.8-flash-high", Payload: []byte(`{"reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`)}
+	req := cliproxyexecutor.Request{Model: "gemini-3.8-flash-high(low)", Payload: []byte(`{"reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`)}
 	if _, errExecute := executor.NewAntigravityExecutor(restarted.cfg).Execute(t.Context(), loaded, req, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI}); errExecute != nil {
 		t.Fatal(errExecute)
 	}

@@ -26,8 +26,17 @@ func SelectAntigravityRequestModel(ctx context.Context, cfg *config.Config, auth
 		from = "antigravity"
 	}
 	level := thinking.RequestedAntigravityThinkingLevel(source, from, model)
+	// A listed variant such as gemini-4-neon-xhigh keeps its own level over the
+	// request's thinking setting; a "(level)" suffix still overrides both.
+	keepNamed := !thinking.ParseSuffix(model).HasSuffix && thinking.HasRequestedAntigravityThinking(source, from)
 	selection := cliproxyauth.AntigravityModelSelection{ID: baseModel}
-	if level != "" || !countTokens {
+	switch {
+	case keepNamed:
+		selection = cliproxyauth.SelectNamedAntigravityModel(ctx, auth, baseModel, string(level), cfg)
+		if selection.NamedLevel != "" {
+			level = thinking.ThinkingLevel(selection.NamedLevel)
+		}
+	case level != "" || !countTokens:
 		selection = cliproxyauth.SelectAntigravityModel(ctx, auth, baseModel, string(level), cfg)
 	}
 	return AntigravityRequestModel{AntigravityModelSelection: selection, Level: level}

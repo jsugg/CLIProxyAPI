@@ -170,16 +170,29 @@ func LookupAntigravityModelEnum(ctx context.Context, auth *Auth, upstreamModelID
 
 // AntigravityModelSelection holds an upstream model and its metadata for one attempt.
 // A positive MaxOutputTokens indicates a match in the account's thinking groups.
+// NamedLevel is set when the requested ID was kept at the level its name declares.
 type AntigravityModelSelection struct {
 	ID              string
 	Enum            string
 	MaxOutputTokens int
 	WebSearch       bool
+	NamedLevel      string
 }
 
 // SelectAntigravityModel resolves a thinking variant and its enum from a single
 // credential-scoped catalog snapshot. An empty or unmatched level keeps the original ID.
 func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, level string, cfg *config.Config) AntigravityModelSelection {
+	return selectAntigravityModel(ctx, auth, upstreamModelID, level, false, cfg)
+}
+
+// SelectNamedAntigravityModel is SelectAntigravityModel, except that a requested
+// ID listed as a thinking variant (gemini-4-neon-xhigh) keeps its own level
+// instead of switching to level.
+func SelectNamedAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, level string, cfg *config.Config) AntigravityModelSelection {
+	return selectAntigravityModel(ctx, auth, upstreamModelID, level, true, cfg)
+}
+
+func selectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, level string, keepNamed bool, cfg *config.Config) AntigravityModelSelection {
 	selection := AntigravityModelSelection{ID: upstreamModelID}
 	if !validAntigravityModelEnumAuth(auth) || upstreamModelID == "" || len(upstreamModelID) > antigravityModelEnumMaxBytes {
 		return selection
@@ -220,8 +233,8 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 			return ""
 		}
 		selection.Enum = lookupEnum(upstreamModelID)
-		if groups := snapshot.Get("thinkingGroups"); level != "" && groups.IsObject() {
-			selection.selectThinkingVariant(level, AntigravityExcludedModels(auth, cfg), lookupEnum, func(group, level string) (int, bool) {
+		if groups := snapshot.Get("thinkingGroups"); (level != "" || keepNamed) && groups.IsObject() {
+			selection.selectThinkingVariant(level, keepNamed, AntigravityExcludedModels(auth, cfg), lookupEnum, func(group, level string) (int, bool) {
 				levels := groups.Get(ojson.Escape(group))
 				if !levels.IsObject() {
 					return -1, false
@@ -248,8 +261,8 @@ func SelectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 					return ""
 				}
 				selection.Enum = lookupEnum(upstreamModelID)
-				if level != "" && len(snapshot.ThinkingGroups) > 0 {
-					selection.selectThinkingVariant(level, AntigravityExcludedModels(auth, cfg), lookupEnum, func(group, level string) (int, bool) {
+				if (level != "" || keepNamed) && len(snapshot.ThinkingGroups) > 0 {
+					selection.selectThinkingVariant(level, keepNamed, AntigravityExcludedModels(auth, cfg), lookupEnum, func(group, level string) (int, bool) {
 						levels, isGroup := snapshot.ThinkingGroups[group]
 						if limit, listed := levels[level]; listed && limit >= 0 {
 							return limit, true
@@ -302,9 +315,10 @@ func SameAntigravityModelCatalogScope(before, after *Auth) bool {
 
 // lookupLimit returns -1 for a missing or malformed member and zero for a
 // declared member that cannot serve as a target.
-func (selection *AntigravityModelSelection) selectThinkingVariant(level string, excluded []string, lookupEnum func(string) string, lookupLimit func(group, level string) (int, bool)) {
+func (selection *AntigravityModelSelection) selectThinkingVariant(level string, keepNamed bool, excluded []string, lookupEnum func(string) string, lookupLimit func(group, level string) (int, bool)) {
 	group := selection.ID
 	limit, isGroup := lookupLimit(group, level)
+	named := false
 	if !isGroup {
 		// Try the longest group first. A shared prefix is not evidence of
 		// membership; the complete suffix must be listed in that group.
@@ -319,7 +333,11 @@ func (selection *AntigravityModelSelection) selectThinkingVariant(level string, 
 				continue
 			}
 			if current, _ := lookupLimit(group, suffix); current >= 0 {
-				limit, _ = lookupLimit(group, level)
+				if named = keepNamed && current > 0; named {
+					level, limit = suffix, current
+				} else {
+					limit, _ = lookupLimit(group, level)
+				}
 				break
 			}
 		}
@@ -336,6 +354,9 @@ func (selection *AntigravityModelSelection) selectThinkingVariant(level string, 
 	}
 	if enum := lookupEnum(target); enum != "" {
 		selection.ID, selection.Enum, selection.MaxOutputTokens = target, enum, limit
+		if named {
+			selection.NamedLevel = level
+		}
 	}
 }
 

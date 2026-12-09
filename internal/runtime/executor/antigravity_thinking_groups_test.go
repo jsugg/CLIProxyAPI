@@ -55,15 +55,17 @@ func TestAntigravityThinkingGroupsGenerate(t *testing.T) {
 		wantLevel            string
 		wantMax              int64
 	}{
-		{"variant", high, native, false, low, "M320", "LOW", 65536},
+		{"variant keeps its named level", high, native, false, high, "M321", "HIGH", 32768},
+		{"named level wins over disabled thinking", high, strings.Replace(native, `"thinkingLevel":"LOW"`, `"thinkingBudget":0`, 1), false, high, "M321", "HIGH", 32768},
+		{"suffix switches a named variant", high + "(low)", native, false, low, "M320", "LOW", 65536},
 		{"group", "gemini-3.8-flash", native, false, low, "M320", "LOW", 65536},
 		{"same variant", low, native, false, low, "M320", "LOW", 65536},
 		{"more-specific group owns zero-limit member", "gemini-3.8-flash-very-high", native, false, "gemini-3.8-flash-very-high", "M323", "LOW", 0},
 		{"zero limit is membership", "gemini-3.8-flash-medium", native, false, low, "M320", "LOW", 65536},
-		{"blank target enum", high, native, false, high, "M321", "LOW", 0},
-		{"missing target enum", high, native, false, high, "M321", "LOW", 0},
+		{"blank target enum", high + "(low)", native, false, high, "M321", "LOW", 0},
+		{"missing target enum", high + "(low)", native, false, high, "M321", "LOW", 0},
 		{"declared custom suffix", high + "(very-high)", native, false, "gemini-3.8-flash-very-high", "M323", "VERY-HIGH", 81920},
-		{"native thinking alias", high, strings.ReplaceAll(native, `"thinkingConfig"`, `"thinking_config"`), false, low, "M320", "LOW", 65536},
+		{"native thinking alias", "gemini-3.8-flash", strings.ReplaceAll(native, `"thinkingConfig"`, `"thinking_config"`), false, low, "M320", "LOW", 65536},
 		{"tiered is not a member", tiered, native, false, tiered, "M322", "LOW", 0},
 		{"missing level", high + "(medium)", native, false, high, "M321", "MEDIUM", 0},
 		{"no thinking", high, noThinking, false, high, "M321", "", 0},
@@ -124,14 +126,14 @@ func TestAntigravityThinkingGroupsProtocols(t *testing.T) {
 		wantModel, wantEnum, level string
 		wantMax                    int64
 	}{
-		{"Gemini ultra original input", "gemini-demo-ultra-low", geminiInput, antigravityGeneratePath, sdktranslator.FormatGemini, "gemini-demo-ultra-xhigh", "M11", "XHIGH", 80000},
-		{"Claude original input", "claude-demo-low", claudeInput, antigravityStreamPath, sdktranslator.FormatClaude, "claude-demo-xhigh", "M21", "XHIGH", 60000},
+		{"Gemini ultra original input", "gemini-demo-ultra", geminiInput, antigravityGeneratePath, sdktranslator.FormatGemini, "gemini-demo-ultra-xhigh", "M11", "XHIGH", 80000},
+		{"Claude original input", "claude-demo", claudeInput, antigravityStreamPath, sdktranslator.FormatClaude, "claude-demo-xhigh", "M21", "XHIGH", 60000},
 		{"Claude ultra suffix wins on stream", "claude-demo-ultra-xhigh(low)", claudeInput, antigravityStreamPath, sdktranslator.FormatClaude, "claude-demo-ultra-low", "M30", "LOW", 90000},
-		{"OpenAI snake-case generation", "gemini-demo-ultra-low", `{"generation_config":{"thinking_config":{"thinking_level":"xhigh"}},"messages":[{"role":"user","content":"hi"}]}`, antigravityGeneratePath, sdktranslator.FormatOpenAI, "gemini-demo-ultra-xhigh", "M11", "XHIGH", 80000},
-		{"OpenAI nested snake level overrides effort", "gemini-demo-ultra-xhigh", `{"reasoning_effort":"xhigh","generation_config":{"thinking_config":{"thinking_level":"low"}},"messages":[{"role":"user","content":"hi"}]}`, antigravityGeneratePath, sdktranslator.FormatOpenAI, "gemini-demo-ultra-low", "M10", "LOW", 70000},
-		{"Interactions reasoning overrides generation", "gemini-demo-ultra-low", `{"reasoning":{"effort":"xhigh"},"generation_config":{"thinking_level":"low"},"input":"hi"}`, antigravityGeneratePath, sdktranslator.FormatInteractions, "gemini-demo-ultra-xhigh", "M11", "XHIGH", 80000},
-		{"Interactions compatibility spelling", "gemini-demo-ultra-low", `{"reasoning":{"thinking_level":"xhigh"},"input":"hi"}`, antigravityGeneratePath, sdktranslator.FormatInteractions, "gemini-demo-ultra-xhigh", "M11", "XHIGH", 80000},
-		{"Responses original input on stream", "gemini-demo-ultra-low", `{"reasoning":{"effort":"xhigh"},"input":"hi"}`, antigravityStreamPath, sdktranslator.FormatOpenAIResponse, "gemini-demo-ultra-xhigh", "M11", "XHIGH", 80000},
+		{"OpenAI snake-case generation", "gemini-demo-ultra", `{"generation_config":{"thinking_config":{"thinking_level":"xhigh"}},"messages":[{"role":"user","content":"hi"}]}`, antigravityGeneratePath, sdktranslator.FormatOpenAI, "gemini-demo-ultra-xhigh", "M11", "XHIGH", 80000},
+		{"OpenAI nested snake level overrides effort", "gemini-demo-ultra", `{"reasoning_effort":"xhigh","generation_config":{"thinking_config":{"thinking_level":"low"}},"messages":[{"role":"user","content":"hi"}]}`, antigravityGeneratePath, sdktranslator.FormatOpenAI, "gemini-demo-ultra-low", "M10", "LOW", 70000},
+		{"Interactions reasoning overrides generation", "gemini-demo-ultra", `{"reasoning":{"effort":"xhigh"},"generation_config":{"thinking_level":"low"},"input":"hi"}`, antigravityGeneratePath, sdktranslator.FormatInteractions, "gemini-demo-ultra-xhigh", "M11", "XHIGH", 80000},
+		{"Interactions compatibility spelling", "gemini-demo-ultra", `{"reasoning":{"thinking_level":"xhigh"},"input":"hi"}`, antigravityGeneratePath, sdktranslator.FormatInteractions, "gemini-demo-ultra-xhigh", "M11", "XHIGH", 80000},
+		{"Responses original input on stream", "gemini-demo-ultra", `{"reasoning":{"effort":"xhigh"},"input":"hi"}`, antigravityStreamPath, sdktranslator.FormatOpenAIResponse, "gemini-demo-ultra-xhigh", "M11", "XHIGH", 80000},
 		{"Claude adaptive without effort", "claude-demo-low", `{"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"hi"}]}`, antigravityStreamPath, sdktranslator.FormatClaude, "claude-demo-low", "M20", "", 0},
 		{"Count tokens honors numeric suffix", "gemini-demo-ultra-xhigh(1024)", geminiInput, antigravityCountTokensPath, sdktranslator.FormatGemini, "models/gemini-demo-ultra-low", "", "LOW", 70000},
 	} {
@@ -175,9 +177,9 @@ func TestAntigravityThinkingGroupsPayloadRulesLast(t *testing.T) {
 			Params: []string{"labels.model_enum", "model"},
 		}},
 	}}
-	got := captureAntigravityThinkingGroupRequest(t, cfg, auth, model, sdktranslator.FormatOpenAI, payload, antigravityGeneratePath, "client-alias")
+	got := captureAntigravityThinkingGroupRequest(t, cfg, auth, model+"(low)", sdktranslator.FormatOpenAI, payload, antigravityGeneratePath, "client-alias")
 	assertAntigravityThinkingGroupRequest(t, got, "model", "gemini-demo-low", "", "OVERRIDE", 1234)
-	count := captureAntigravityThinkingGroupRequest(t, cfg, auth, model, sdktranslator.FormatOpenAI, payload, antigravityCountTokensPath, "client-alias")
+	count := captureAntigravityThinkingGroupRequest(t, cfg, auth, model+"(low)", sdktranslator.FormatOpenAI, payload, antigravityCountTokensPath, "client-alias")
 	assertAntigravityThinkingGroupRequest(t, count, "request.model", "", "", "OVERRIDE", 1234)
 }
 
@@ -258,7 +260,7 @@ func TestAntigravityThinkingGroupsHomeRetry(t *testing.T) {
 	dispatch := &antigravityThinkingGroupsDispatcher{t: t, auths: []*cliproxyauth.Auth{first, second}}
 	manager.PublishHomeDispatch(dispatch, executionregistry.New(), 1)
 
-	req := cliproxyexecutor.Request{Model: low, Payload: []byte(`{"reasoning_effort":"xhigh","messages":[{"role":"user","content":"hi"}]}`)}
+	req := cliproxyexecutor.Request{Model: low + "(xhigh)", Payload: []byte(`{"reasoning_effort":"xhigh","messages":[{"role":"user","content":"hi"}]}`)}
 	if _, errExecute := manager.Execute(t.Context(), []string{"antigravity"}, req, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI}); errExecute != nil {
 		t.Fatal(errExecute)
 	}

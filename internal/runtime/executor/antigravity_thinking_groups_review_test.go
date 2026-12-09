@@ -51,7 +51,7 @@ func TestAntigravityThinkingGroupsReviewExclusions(t *testing.T) {
 	const payload = `{"reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`
 	check := func(model, enum string, limit int64) {
 		t.Helper()
-		got := captureAntigravityThinkingGroupRequest(t, cfg, auth, reviewHigh, sdktranslator.FormatOpenAI, payload, antigravityGeneratePath)
+		got := captureAntigravityThinkingGroupRequest(t, cfg, auth, reviewHigh+"(low)", sdktranslator.FormatOpenAI, payload, antigravityGeneratePath)
 		level := "LOW"
 		if limit == 0 {
 			level = ""
@@ -106,7 +106,7 @@ func TestAntigravityThinkingGroupsReviewCooldownUsesTarget(t *testing.T) {
 					t.Fatalf("expected 429, got %v", err)
 				}
 			}
-			call(reviewHigh, `{"reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`)
+			call(reviewHigh+"(low)", `{"reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`)
 			if calls != 1 {
 				t.Fatalf("source cooldown blocked the target: %d upstream calls", calls)
 			}
@@ -149,11 +149,11 @@ func TestAntigravityThinkingGroupsReviewLocalManagerCooldown(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}`))}, nil
 	}))
 	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI}
-	req := cliproxyexecutor.Request{Model: reviewHigh, Payload: []byte(`{"reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`)}
+	req := cliproxyexecutor.Request{Model: reviewHigh + "(low)", Payload: []byte(`{"reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`)}
 	if _, errExecute := manager.Execute(ctx, []string{"antigravity"}, req, opts); errExecute == nil || calls != 1 {
 		t.Fatalf("routed request did not exercise target cooldown: calls=%d err=%v", calls, errExecute)
 	}
-	req.Payload = []byte(`{"messages":[{"role":"user","content":"hi"}]}`)
+	req.Model, req.Payload = reviewHigh, []byte(`{"messages":[{"role":"user","content":"hi"}]}`)
 	if _, errExecute := manager.Execute(ctx, []string{"antigravity"}, req, opts); errExecute != nil {
 		t.Fatalf("source model was blocked by the target cooldown: %v", errExecute)
 	}
@@ -182,7 +182,7 @@ func TestAntigravityThinkingGroupsReviewClaudeSearchUsesTarget(t *testing.T) {
 	cfg := &config.Config{Home: config.HomeConfig{Enabled: true}}
 	check := func(credential *cliproxyauth.Auth, wantSearch bool) {
 		t.Helper()
-		got := captureAntigravityThinkingGroupRequest(t, cfg, credential, reviewHigh, sdktranslator.FormatClaude, payload, antigravityGeneratePath)
+		got := captureAntigravityThinkingGroupRequest(t, cfg, credential, reviewHigh+"(low)", sdktranslator.FormatClaude, payload, antigravityGeneratePath)
 		if got.Get("model").Str != reviewLow || (got.Get("requestType").Str == "web_search") != wantSearch || got.Get("request.tools.0.googleSearch").Exists() != wantSearch {
 			t.Errorf("web search should be %v for selected low: %s", wantSearch, got.Raw)
 		}
@@ -287,7 +287,7 @@ func TestAntigravityThinkingGroupsReviewGenericFeedback(t *testing.T) {
 				}
 				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"temporarily unavailable"},"modelVersion":"untrusted-model"}`))}, nil
 			}))
-			req := cliproxyexecutor.Request{Model: high, Payload: []byte(`{"reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`)}
+			req := cliproxyexecutor.Request{Model: high + "(low)", Payload: []byte(`{"reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`)}
 			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: "public-alias"}}
 			if mode == "claude" {
 				req.Payload = []byte(`{"thinking":{"type":"adaptive"},"output_config":{"effort":"low"},"messages":[{"role":"user","content":"hi"}]}`)
@@ -377,14 +377,14 @@ func TestAntigravityThinkingGroupsReviewClaudeCreditsFallback(t *testing.T) {
 		targetStatus                     cliproxyauth.Status
 	}{
 		{name: "direct-low", model: low, failure: quotaError, failureStatus: http.StatusTooManyRequests, credits: true, wantRetry: true},
-		{name: "switched-low", model: high, failure: quotaError, failureStatus: http.StatusTooManyRequests, credits: true, wantRetry: true},
-		{name: "switched-low-stream", model: high, failure: quotaError, failureStatus: http.StatusTooManyRequests, credits: true, wantRetry: true, stream: true},
-		{name: "switched-long-rate-limit", model: high, failure: rateLimitError, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true, wantRetry: true},
-		{name: "switched-short-rate-limit", model: high, failure: rateLimitError, failureStatus: http.StatusTooManyRequests, retryAfter: "45", credits: true},
-		{name: "switched-short-quota-hint", model: high, failure: quotaError, failureStatus: http.StatusTooManyRequests, retryAfter: "45", credits: true},
-		{name: "credits-disabled", model: high, failure: quotaError, failureStatus: http.StatusTooManyRequests},
-		{name: "non-quota-cooldown", model: high, failure: capacityError, failureStatus: http.StatusServiceUnavailable, credits: true},
-		{name: "target-disabled", model: high, failureStatus: http.StatusServiceUnavailable, credits: true, targetStatus: cliproxyauth.StatusDisabled},
+		{name: "switched-low", model: high + "(low)", failure: quotaError, failureStatus: http.StatusTooManyRequests, credits: true, wantRetry: true},
+		{name: "switched-low-stream", model: high + "(low)", failure: quotaError, failureStatus: http.StatusTooManyRequests, credits: true, wantRetry: true, stream: true},
+		{name: "switched-long-rate-limit", model: high + "(low)", failure: rateLimitError, failureStatus: http.StatusTooManyRequests, retryAfter: "600", credits: true, wantRetry: true},
+		{name: "switched-short-rate-limit", model: high + "(low)", failure: rateLimitError, failureStatus: http.StatusTooManyRequests, retryAfter: "45", credits: true},
+		{name: "switched-short-quota-hint", model: high + "(low)", failure: quotaError, failureStatus: http.StatusTooManyRequests, retryAfter: "45", credits: true},
+		{name: "credits-disabled", model: high + "(low)", failure: quotaError, failureStatus: http.StatusTooManyRequests},
+		{name: "non-quota-cooldown", model: high + "(low)", failure: capacityError, failureStatus: http.StatusServiceUnavailable, credits: true},
+		{name: "target-disabled", model: high + "(low)", failureStatus: http.StatusServiceUnavailable, credits: true, targetStatus: cliproxyauth.StatusDisabled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			auth := newIssue7865TestAuth(t.Name())
@@ -573,7 +573,7 @@ func TestAntigravityThinkingGroupsReviewHomeCooldownAndUsage(t *testing.T) {
 		usage.RegisterNamedPlugin(t.Name()+"-blocked", antigravityUsageNoop{})
 		usage.RegisterNamedPlugin(t.Name()+"-next", antigravityUsageNoop{})
 	})
-	req := cliproxyexecutor.Request{Model: reviewHigh, Payload: []byte(`{"reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`)}
+	req := cliproxyexecutor.Request{Model: reviewHigh + "(low)", Payload: []byte(`{"reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`)}
 	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: "public-alias"}}
 	_, errExecute := manager.Execute(t.Context(), []string{"antigravity"}, req, opts)
 	var status interface{ StatusCode() int }
