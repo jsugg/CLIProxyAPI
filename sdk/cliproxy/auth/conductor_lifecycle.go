@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -765,7 +766,13 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	existingBeforeSave := existing.Clone()
 	refreshPatchBeforeSave := auth.CodexRefreshPatch
 	persistMetaMint := (mode == updateModePrepare || mode == updateModeRefresh) && strings.EqualFold(strings.TrimSpace(auth.Provider), "meta")
+	expectedCodexAcct, scopedCodex := ExpectedCodexAccountIDFromContext(ctx)
+	scopedCodex = scopedCodex && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex")
 	if errPersist := m.persistLocked(ctx, auth); errPersist != nil {
+		if errors.Is(errPersist, ErrStaleSubscriptionObservation) || scopedCodex {
+			m.mu.Unlock()
+			return nil, false, true, false, ErrStaleSubscriptionObservation
+		}
 		// A minted Meta key must reach the store before requests can use it.
 		if persistMetaMint {
 			m.mu.Unlock()
@@ -773,6 +780,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		}
 		// Ordinary persistence failures remain non-fatal, but never silent.
 		log.WithFields(log.Fields{"auth_id": auth.ID, "credential": auth.ID, "provider": auth.Provider}).Warnf("failed to persist updated auth %s (%s): %v", auth.Provider, auth.ID, errPersist)
+	}
+	if scopedCodex && CodexEffectiveAccountID(auth) != expectedCodexAcct {
+		m.mu.Unlock()
+		return nil, false, true, false, ErrStaleSubscriptionObservation
 	}
 	if m.authEpochs[auth.ID] != auth.RegistrationEpoch {
 		m.mu.Unlock()

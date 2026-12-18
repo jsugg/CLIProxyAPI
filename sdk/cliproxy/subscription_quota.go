@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
@@ -33,15 +34,21 @@ type copilotInitialProbeCheck struct {
 type subscriptionQuotaMonitor struct {
 	manager       *coreauth.Manager
 	fetch         func(context.Context, *coreauth.Auth) ([]byte, error)
+	refresh       func(context.Context, *coreauth.Auth) (*coreauth.Auth, error)
 	checks        map[string]subscriptionQuotaCheck
 	initialChecks map[string]copilotInitialProbeCheck
 	probed        map[string]copilotInitialProbeIdentity
 }
 
 func newSubscriptionQuotaMonitor(m *coreauth.Manager, fetch func(context.Context, *coreauth.Auth) ([]byte, error)) *subscriptionQuotaMonitor {
+	var refresh func(context.Context, *coreauth.Auth) (*coreauth.Auth, error)
+	if m != nil {
+		refresh = m.RefreshSubscriptionQuotaAuth
+	}
 	return &subscriptionQuotaMonitor{
 		manager:       m,
 		fetch:         fetch,
+		refresh:       refresh,
 		checks:        make(map[string]subscriptionQuotaCheck),
 		initialChecks: make(map[string]copilotInitialProbeCheck),
 		probed:        make(map[string]copilotInitialProbeIdentity),
@@ -158,10 +165,22 @@ func (m *subscriptionQuotaMonitor) check(ctx context.Context, now time.Time) {
 				if ctx.Err() != nil {
 					continue
 				}
-				body, err := m.fetch(ctx, job.auth)
+				authSnapshot := job.auth
+				body, err := m.fetch(ctx, authSnapshot)
+				var upstream *helps.SubscriptionQuotaError
+				if errors.As(err, &upstream) && upstream.Status == http.StatusUnauthorized &&
+					m.refresh != nil && coreauth.CanRefreshSubscriptionQuotaAuth(authSnapshot) {
+					refreshed, errRefresh := m.refresh(ctx, authSnapshot)
+					if errRefresh == nil && coreauth.SubscriptionQuotaTokenRotated(authSnapshot, refreshed) {
+						authSnapshot = refreshed
+						body, err = m.fetch(ctx, authSnapshot)
+					} else if errors.Is(errRefresh, coreauth.ErrStaleSubscriptionObservation) {
+						err = errRefresh
+					}
+				}
 				recovered := false
 				if err == nil {
-					recovered, err = m.manager.ReconcileSubscriptionQuota(ctx, job.auth, body)
+					recovered, err = m.manager.ReconcileSubscriptionQuota(ctx, authSnapshot, body)
 				}
 				results <- outcome{job.auth.ID, job.initial, job.identity, err, recovered}
 			}

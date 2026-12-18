@@ -2,11 +2,15 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
@@ -636,5 +640,219 @@ func TestCopilotEntitlementSurvivesSameGrantUpdate(t *testing.T) {
 	current, err = m.Update(ctx, replacement)
 	if err != nil || current.CopilotChatDisabled() {
 		t.Fatalf("replacement grant inherited denial: err=%v", err)
+	}
+}
+
+func TestPersistCodexAuthFileScopedRejectsMissingInvalidAndMismatchedDisk(t *testing.T) {
+	ctx := WithExpectedCodexAccountID(context.Background(), "acct-expected")
+	sources := []struct {
+		name    string
+		missing bool
+		content string
+	}{
+		{name: "missing", missing: true},
+		{name: "empty", content: ""},
+		{name: "empty_object", content: "{}"},
+		{name: "null", content: "null"},
+		{name: "malformed", content: "{bad"},
+		{name: "other_account", content: `{"type":"codex","account_id":"acct-other","access_token":"tok"}`},
+	}
+
+	for _, branch := range []string{"refresh_patch", "storage", "metadata_only"} {
+		for _, src := range sources {
+			t.Run(branch+"/"+src.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "codex.json")
+				if !src.missing {
+					if errWrite := os.WriteFile(path, []byte(src.content), 0o600); errWrite != nil {
+						t.Fatal(errWrite)
+					}
+				}
+				meta := map[string]any{
+					"type":          "codex",
+					"account_id":    "acct-expected",
+					"access_token":  "fresh-tok",
+					"refresh_token": "fresh-rt",
+				}
+				a := &Auth{ID: "codex.json", Provider: "codex", Metadata: meta}
+				switch branch {
+				case "refresh_patch":
+					a.CodexRefreshPatch = codex.NewCredentialRefreshPatch(meta, meta, true, false)
+				case "storage":
+					a.Storage = &codex.CodexTokenStorage{
+						AccountID:    "acct-expected",
+						AccessToken:  "fresh-tok",
+						RefreshToken: "fresh-rt",
+					}
+				}
+				handled, errPersist := PersistCodexAuthFile(ctx, path, a)
+				if !handled || !errors.Is(errPersist, ErrStaleSubscriptionObservation) {
+					t.Fatalf("handled=%v err=%v, want true / ErrStaleSubscriptionObservation", handled, errPersist)
+				}
+				if src.missing {
+					if _, errStat := os.Stat(path); !os.IsNotExist(errStat) {
+						t.Fatalf("deleted file was recreated on scoped save: errStat=%v", errStat)
+					}
+				} else {
+					after, errRead := os.ReadFile(path)
+					if errRead != nil || string(after) != src.content {
+						t.Fatalf("disk file modified: got=%q want=%q err=%v", string(after), src.content, errRead)
+					}
+				}
+			})
+		}
+	}
+
+	// Using a regular file as the parent forces WithFileLock setup to fail before os.ReadFile;
+	// scoped saves must still fail closed with ErrStaleSubscriptionObservation.
+	t.Run("refresh_patch/inaccessible_parent_dir_fails_closed", func(t *testing.T) {
+		blocker := filepath.Join(t.TempDir(), "not-a-dir")
+		if errWrite := os.WriteFile(blocker, []byte("file"), 0o600); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+		path := filepath.Join(blocker, "codex.json")
+		meta := map[string]any{"type": "codex", "account_id": "acct-expected", "access_token": "fresh-tok"}
+		a := &Auth{
+			ID:                "codex.json",
+			Provider:          "codex",
+			Metadata:          meta,
+			CodexRefreshPatch: codex.NewCredentialRefreshPatch(meta, meta, true, false),
+		}
+		handled, errPersist := PersistCodexAuthFile(ctx, path, a)
+		if !handled || !errors.Is(errPersist, ErrStaleSubscriptionObservation) {
+			t.Fatalf("handled=%v err=%v, want true / ErrStaleSubscriptionObservation", handled, errPersist)
+		}
+	})
+
+	// A scoped storage save must not leave ValidateAccountScope attached to auth.Storage
+	// for subsequent unscoped saves.
+	t.Run("storage/validator_not_retained_after_scoped_save", func(t *testing.T) {
+		dir := t.TempDir()
+		path1 := filepath.Join(dir, "codex.json")
+		if errWrite := os.WriteFile(path1, []byte(`{"type":"codex","account_id":"acct-expected","access_token":"old"}`), 0o600); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+		a := &Auth{
+			ID:       "codex.json",
+			Provider: "codex",
+			Metadata: map[string]any{"type": "codex", "account_id": "acct-expected", "access_token": "tok-1"},
+			Storage: &codex.CodexTokenStorage{
+				AccountID:   "acct-expected",
+				AccessToken: "tok-1",
+			},
+		}
+		if handled, errPersist := PersistCodexAuthFile(ctx, path1, a); !handled || errPersist != nil {
+			t.Fatalf("initial scoped storage save failed: handled=%v err=%v", handled, errPersist)
+		}
+		// Subsequent unscoped save to a new/missing path must not fail with the old scope validator.
+		path2 := filepath.Join(dir, "codex-unscoped.json")
+		a.Metadata["account_id"] = "acct-other"
+		if handled, errPersist := PersistCodexAuthFile(context.Background(), path2, a); !handled || errPersist != nil {
+			t.Fatalf("subsequent unscoped storage save inherited old validator: handled=%v err=%v", handled, errPersist)
+		}
+	})
+
+	// Unscoped refresh-patch save preserves existing behavior for `{}` source files.
+	t.Run("refresh_patch/unscoped_empty_object_preserved", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "codex.json")
+		if errWrite := os.WriteFile(path, []byte("{}"), 0o600); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+		meta := map[string]any{"type": "codex", "account_id": "acct-expected", "access_token": "fresh-tok", "refresh_token": "fresh-rt"}
+		a := &Auth{
+			ID:                "codex.json",
+			Provider:          "codex",
+			Metadata:          meta,
+			CodexRefreshPatch: codex.NewCredentialRefreshPatch(meta, meta, true, false),
+		}
+		handled, errPersist := PersistCodexAuthFile(context.Background(), path, a)
+		if !handled || errPersist != nil {
+			t.Fatalf("unscoped empty-object refresh failed: handled=%v err=%v", handled, errPersist)
+		}
+	})
+
+	// Metadata-only scoped save must also reject an outgoing auth whose account mismatches.
+	t.Run("metadata_only/outgoing_account_mismatch", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "codex.json")
+		orig := `{"type":"codex","account_id":"acct-expected","access_token":"old-tok"}`
+		if errWrite := os.WriteFile(path, []byte(orig), 0o600); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+		a := &Auth{
+			ID:       "codex.json",
+			Provider: "codex",
+			Metadata: map[string]any{"type": "codex", "account_id": "acct-wrong", "access_token": "wrong-tok"},
+		}
+		handled, errPersist := PersistCodexAuthFile(ctx, path, a)
+		if !handled || !errors.Is(errPersist, ErrStaleSubscriptionObservation) {
+			t.Fatalf("handled=%v err=%v, want true / ErrStaleSubscriptionObservation", handled, errPersist)
+		}
+		after, _ := os.ReadFile(path)
+		if string(after) != orig {
+			t.Fatalf("disk file modified: got=%q want=%q", string(after), orig)
+		}
+	})
+}
+
+type failingSaveQuotaStore struct {
+	saveErr error
+}
+
+func (s *failingSaveQuotaStore) List(context.Context) ([]*Auth, error) { return nil, nil }
+func (s *failingSaveQuotaStore) Save(context.Context, *Auth) (string, error) {
+	return "", s.saveErr
+}
+func (s *failingSaveQuotaStore) Delete(context.Context, string) error { return nil }
+
+type staticCodexQuotaRefreshExecutor struct {
+	nextToken string
+}
+
+func (e *staticCodexQuotaRefreshExecutor) Identifier() string { return "codex" }
+func (e *staticCodexQuotaRefreshExecutor) Refresh(_ context.Context, auth *Auth) (*Auth, error) {
+	updated := auth.Clone()
+	updated.Metadata["access_token"] = e.nextToken
+	return updated, nil
+}
+func (e *staticCodexQuotaRefreshExecutor) Execute(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, nil
+}
+func (e *staticCodexQuotaRefreshExecutor) ExecuteStream(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	return nil, nil
+}
+func (e *staticCodexQuotaRefreshExecutor) CountTokens(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, nil
+}
+func (e *staticCodexQuotaRefreshExecutor) HttpRequest(context.Context, *Auth, *http.Request) (*http.Response, error) {
+	return nil, nil
+}
+
+func TestRefreshSubscriptionQuotaAuthFailsClosedOnGenericStoreSaveError(t *testing.T) {
+	store := &failingSaveQuotaStore{}
+	m := NewManager(store, nil, nil)
+	m.RegisterExecutor(&staticCodexQuotaRefreshExecutor{nextToken: "rotated-but-unpersisted"})
+
+	base, err := m.Register(context.Background(), &Auth{
+		ID:       "codex-generic-save-err.json",
+		Provider: "codex",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"type":          "codex",
+			"account_id":    "acct-1",
+			"access_token":  "orig-tok",
+			"refresh_token": "orig-rt",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	store.saveErr = errors.New("simulated generic I/O failure")
+	_, errRefresh := m.RefreshSubscriptionQuotaAuth(context.Background(), base)
+	if !errors.Is(errRefresh, ErrStaleSubscriptionObservation) {
+		t.Fatalf("errRefresh = %v, want ErrStaleSubscriptionObservation", errRefresh)
+	}
+	stored, _ := m.GetByID(base.ID)
+	if got, _ := stored.Metadata["access_token"].(string); got != "orig-tok" {
+		t.Fatalf("manager published refresh despite generic store save error: access_token=%q", got)
 	}
 }

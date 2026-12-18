@@ -15,6 +15,7 @@ import (
 	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
@@ -741,7 +742,11 @@ func applyPreservedRenewalState(existing, updated *Auth, mode updateAuthMode, no
 			return
 		}
 		updated.RequiresSignIn = false
-		updated.RefreshError = nil
+		if outerErr != nil && (failedOuterRT == "" || currentOuterRT == failedOuterRT) {
+			updated.RefreshError = sanitizeRenewalError(updated, outerErr)
+		} else {
+			updated.RefreshError = nil
+		}
 		updated.RejectedRefreshToken = ""
 		updated.RejectedSIWCRefreshToken = ""
 		updated.RenewalWarnedRefreshToken = ""
@@ -1537,11 +1542,19 @@ var (
 	errVerifyCredentialSuperseded = errors.New("credential superseded before or during refresh")
 )
 
+type refreshRequestOptions struct {
+	subscriptionQuotaBase *Auth
+}
+
 func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAccessToken string, registrationEpoch uint64) (*Auth, error) {
 	return m.refreshAuthForRequestAtVersion(ctx, id, failedAccessToken, registrationEpoch, 0)
 }
 
 func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failedAccessToken string, registrationEpoch, credentialVersion uint64) (*Auth, error) {
+	return m.refreshAuthForRequestWithOptions(ctx, id, failedAccessToken, registrationEpoch, credentialVersion, refreshRequestOptions{})
+}
+
+func (m *Manager) refreshAuthForRequestWithOptions(ctx context.Context, id, failedAccessToken string, registrationEpoch, credentialVersion uint64, opts refreshRequestOptions) (*Auth, error) {
 	if m == nil {
 		return nil, errors.New("auth manager is nil")
 	}
@@ -1567,16 +1580,66 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	}
 	defer releaseRefresh()
 
-	m.mu.RLock()
-	auth := m.auths[id].Clone()
+	var auth *Auth
 	var exec ProviderExecutor
-	store := m.store
-	if auth != nil {
-		// Use the same effective provider key as request execution so OpenAI-compat
-		// auths registered under namespaced keys still resolve for refresh.
+	var store Store
+	if opts.subscriptionQuotaBase != nil {
+		releaseMutation, errMutation := m.lockAuthMutationContext(ctx, id)
+		if errMutation != nil {
+			return nil, errMutation
+		}
+		nowCheck := time.Now()
+		m.mu.Lock()
+		current := m.auths[id]
+		store = m.store
+		if current == nil {
+			m.mu.Unlock()
+			releaseMutation()
+			return nil, errVerifyCredentialRemoved
+		}
+		if m.HomeEnabled() {
+			m.mu.Unlock()
+			releaseMutation()
+			return nil, errors.New("subscription quota refresh unavailable")
+		}
+		if (registrationEpoch != 0 && current.RegistrationEpoch != registrationEpoch) ||
+			(credentialVersion != 0 && current.CredentialVersion != credentialVersion) ||
+			!CanRefreshSubscriptionQuotaAuth(current) ||
+			!sameCodexAccountScope(current, opts.subscriptionQuotaBase) {
+			m.mu.Unlock()
+			releaseMutation()
+			return nil, errVerifyCredentialSuperseded
+		}
+		if current.RefreshError != nil && current.NextRefreshAfter.After(nowCheck) {
+			refreshErr := current.RefreshError.Clone()
+			m.mu.Unlock()
+			releaseMutation()
+			return nil, refreshErr
+		}
+		if failedAccessToken != "" && recordRejectedTokenOnAuth(current, failedAccessToken) {
+			current.Generation++
+			current.UpdatedAt = nowCheck
+			m.auths[id] = current
+			m.notifyAuthChangeLocked(id)
+			if m.scheduler != nil {
+				m.scheduler.upsertAuth(current.Clone())
+			}
+		}
+		auth = current.Clone()
 		exec, _ = m.executorLocked(executorKeyFromAuth(auth))
+		m.mu.Unlock()
+		releaseMutation()
+	} else {
+		m.mu.RLock()
+		auth = m.auths[id].Clone()
+		store = m.store
+		if auth != nil {
+			// Use the same effective provider key as request execution so OpenAI-compat
+			// auths registered under namespaced keys still resolve for refresh.
+			exec, _ = m.executorLocked(executorKeyFromAuth(auth))
+		}
+		m.mu.RUnlock()
 	}
-	m.mu.RUnlock()
 	if auth == nil {
 		if credentialVersion != 0 {
 			return nil, errVerifyCredentialRemoved
@@ -1608,8 +1671,9 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if credentialVersion != 0 && auth.CredentialVersion != credentialVersion {
 		return nil, errVerifyCredentialSuperseded
 	}
-	if credentialVersion != 0 && failedAccessToken != "" {
+	if opts.subscriptionQuotaBase == nil && credentialVersion != 0 && failedAccessToken != "" {
 		m.markRejectedAccessToken(id, failedAccessToken)
+		recordRejectedTokenOnAuth(auth, failedAccessToken)
 	}
 	if hasDisabledInvalidGrantFailure(auth) && !forceRefresh {
 		return nil, errors.New("auth is disabled with invalid grant")
@@ -1715,7 +1779,14 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	}
 
 	base := auth.Clone()
-	updated, err := exec.Refresh(ctx, base.Clone())
+	execCtx := ctx
+	if opts.subscriptionQuotaBase != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
+		execCtx = WithExpectedCodexAccountID(execCtx, CodexEffectiveAccountID(opts.subscriptionQuotaBase))
+	}
+	updated, err := exec.Refresh(execCtx, base.Clone())
+	if errors.Is(err, ErrStaleSubscriptionObservation) {
+		return nil, ErrStaleSubscriptionObservation
+	}
 	if credentialVersion != 0 && err != nil && ctx != nil && ctx.Err() != nil && !codex.IsRefreshOutcomeUnknown(err) {
 		return nil, ctx.Err()
 	}
@@ -1777,7 +1848,11 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 			}
 		}
 	}
-	log.Debugf("refreshed %s, %s, %v", auth.Provider, auth.ID, err)
+	if err != nil {
+		log.Debugf("refreshed %s, %s, %s", auth.Provider, auth.ID, logging.SafeErrorDiagnostic(err))
+	} else {
+		log.Debugf("refreshed %s, %s, ok", auth.Provider, auth.ID)
+	}
 	if err != nil {
 		unauthorized := isUnauthorizedError(err)
 		invalidGrant := isInvalidGrantError(err)
@@ -2040,13 +2115,25 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 		}
 	}
 	updated.UpdatedAt = now
-	if m.shouldRefresh(updated, now) {
+	if updated.CodexRefreshPatch != nil && updated.CodexRefreshPatch.OuterError() != nil && updated.RefreshError != nil &&
+		!updated.RequiresSignIn && !isTerminalRefreshError(updated, updated.CodexRefreshPatch.OuterError()) {
+		backoff := now.Add(refreshFailureBackoff)
+		if updated.NextRefreshAfter.IsZero() || updated.NextRefreshAfter.Before(backoff) {
+			updated.NextRefreshAfter = backoff
+		}
+	} else if m.shouldRefresh(updated, now) {
 		updated.NextRefreshAfter = now.Add(refreshIneffectiveBackoff)
+	}
+	if opts.subscriptionQuotaBase != nil && !sameCodexAccountScope(updated, opts.subscriptionQuotaBase) {
+		return nil, ErrStaleSubscriptionObservation
 	}
 	// A successful refresh may have rotated upstream tokens after cancellation.
 	// Commit its result with context values intact; keep epoch checks and save ordering.
-	saved, committed, baseSuperseded, errUpdate := m.updateRefreshedAuthWithStatus(context.WithoutCancel(ctx), base, updated)
+	saved, committed, baseSuperseded, errUpdate := m.updateRefreshedAuthWithStatus(context.WithoutCancel(execCtx), base, updated)
 	if errUpdate != nil {
+		if errors.Is(errUpdate, ErrStaleSubscriptionObservation) {
+			return nil, ErrStaleSubscriptionObservation
+		}
 		// Warn, not debug: a restart after a lost persist fails with invalid_grant.
 		log.WithFields(log.Fields{"auth_id": auth.ID, "credential": auth.ID, "provider": auth.Provider}).Warnf("persist refreshed auth %s (%s) failed: %v", auth.Provider, auth.ID, errUpdate)
 		if credentialVersion != 0 && strings.Contains(errUpdate.Error(), "stale registration epoch") {

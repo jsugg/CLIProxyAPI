@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
@@ -407,6 +408,56 @@ func subscriptionCooldownSnapshotCurrent(a, base *Auth) bool {
 	return true
 }
 
+type expectedCodexAccountIDContextKey struct{}
+
+// WithExpectedCodexAccountID binds a refresh context to a specific Codex account
+// scope so executors reject and avoid persisting tokens for a different account.
+func WithExpectedCodexAccountID(ctx context.Context, accountID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, expectedCodexAccountIDContextKey{}, strings.TrimSpace(accountID))
+}
+
+// ExpectedCodexAccountIDFromContext returns the bound Codex account scope, if any.
+func ExpectedCodexAccountIDFromContext(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	accountID, ok := ctx.Value(expectedCodexAccountIDContextKey{}).(string)
+	return accountID, ok
+}
+
+// CodexEffectiveAccountID resolves the ChatGPT account identifier using the same
+// precedence as subscription usage reads: account_id, chatgpt_account_id, then
+// the chatgpt_account_id claim in id_token.
+func CodexEffectiveAccountID(a *Auth) string {
+	if a == nil {
+		return ""
+	}
+	for _, key := range []string{"account_id", "chatgpt_account_id"} {
+		if value := authMetadataString(a, key); value != "" {
+			return value
+		}
+	}
+	if idToken := authMetadataString(a, "id_token"); idToken != "" {
+		if claims, err := codex.ParseJWTToken(idToken); err == nil {
+			return strings.TrimSpace(claims.CodexAuthInfo.ChatgptAccountID)
+		}
+	}
+	return ""
+}
+
+func sameCodexAccountScope(a, base *Auth) bool {
+	if a == nil || base == nil {
+		return false
+	}
+	if a.Provider != "codex" && base.Provider != "codex" {
+		return true
+	}
+	return CodexEffectiveAccountID(a) == CodexEffectiveAccountID(base)
+}
+
 // SubscriptionObservationMatchesCredential checks that a provider read still refers to the same grant.
 func SubscriptionObservationMatchesCredential(a, base *Auth) bool {
 	if a == nil || base == nil || a.ID != base.ID || a.Provider != base.Provider || a.RegistrationEpoch != base.RegistrationEpoch {
@@ -418,10 +469,74 @@ func SubscriptionObservationMatchesCredential(a, base *Auth) bool {
 		cur := authMetadataString(a, "refresh_token")
 		return cur != "" && cur == authMetadataString(base, "refresh_token")
 	}
-	if a.Provider == "codex" && (authMetadataString(a, "account_id") != authMetadataString(base, "account_id") || authMetadataString(a, "chatgpt_account_id") != authMetadataString(base, "chatgpt_account_id")) {
+	if a.Provider == "codex" && !sameCodexAccountScope(a, base) {
 		return false
 	}
 	return a.CredentialVersion == base.CredentialVersion && !CredentialsChanged(a, base)
+}
+
+// CanRefreshSubscriptionQuotaAuth reports whether a subscription usage 401 on this
+// credential can be retried after rotating its OAuth access token. Copilot usage
+// reads authenticate with the GitHub refresh_token directly and are excluded.
+func CanRefreshSubscriptionQuotaAuth(a *Auth) bool {
+	if a == nil || (a.Provider != "claude" && a.Provider != "codex") || a.Disabled || a.Status == StatusDisabled || a.RequiresSignIn || hasUnauthorizedAuthFailure(a) {
+		return false
+	}
+	if strings.TrimSpace(a.Attributes["api_key"]) != "" || strings.TrimSpace(a.Attributes["base_url"]) != "" {
+		return false
+	}
+	return authMetadataString(a, "access_token") != "" && authRefreshToken(a) != ""
+}
+
+// SubscriptionQuotaTokenRotated reports whether a refresh rotated the OAuth
+// access token for the same credential registration and account scope.
+func SubscriptionQuotaTokenRotated(before, after *Auth) bool {
+	if before == nil || after == nil || after.ID != before.ID || after.Provider != before.Provider || after.RegistrationEpoch != before.RegistrationEpoch {
+		return false
+	}
+	if after.Disabled || after.Status == StatusDisabled || after.RequiresSignIn || hasUnauthorizedAuthFailure(after) {
+		return false
+	}
+	if after.Provider == "codex" && !sameCodexAccountScope(after, before) {
+		return false
+	}
+	oldToken := authMetadataString(before, "access_token")
+	newToken := authMetadataString(after, "access_token")
+	return newToken != "" && newToken != oldToken
+}
+
+// RefreshSubscriptionQuotaAuth refreshes a Claude or Codex OAuth credential whose
+// access token was rejected with 401 by a subscription usage read. It fences on
+// registration epoch, credential version, live eligibility, and effective account
+// scope under the refresh lock and mutation gate so a replaced or disabled
+// credential is never rotated, and honors transient refresh-failure backoff.
+func (m *Manager) RefreshSubscriptionQuotaAuth(ctx context.Context, base *Auth) (*Auth, error) {
+	if m == nil || base == nil || m.HomeEnabled() || !CanRefreshSubscriptionQuotaAuth(base) {
+		return nil, errors.New("subscription quota refresh unavailable")
+	}
+	failedToken := authMetadataString(base, "access_token")
+	refreshed, errRefresh := m.refreshAuthForRequestWithOptions(
+		ctx,
+		base.ID,
+		failedToken,
+		base.RegistrationEpoch,
+		base.CredentialVersion,
+		refreshRequestOptions{subscriptionQuotaBase: base},
+	)
+	if errRefresh != nil {
+		if errors.Is(errRefresh, errVerifyCredentialRemoved) || errors.Is(errRefresh, errVerifyCredentialSuperseded) {
+			return nil, ErrStaleSubscriptionObservation
+		}
+		return nil, errRefresh
+	}
+	if refreshed == nil {
+		return nil, ErrStaleSubscriptionObservation
+	}
+	if refreshed.RegistrationEpoch != base.RegistrationEpoch ||
+		(refreshed.Provider == "codex" && !sameCodexAccountScope(refreshed, base)) {
+		return nil, ErrStaleSubscriptionObservation
+	}
+	return refreshed, nil
 }
 
 // ErrStaleSubscriptionObservation means the grant or routing state changed during the read.

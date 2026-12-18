@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -24,20 +23,7 @@ type SubscriptionQuotaError struct {
 
 // SubscriptionQuotaAccountID pins a ChatGPT usage read to the stored account.
 func SubscriptionQuotaAccountID(a *coreauth.Auth) string {
-	if a == nil {
-		return ""
-	}
-	for _, key := range []string{"account_id", "chatgpt_account_id"} {
-		if value, _ := a.Metadata[key].(string); strings.TrimSpace(value) != "" {
-			return strings.TrimSpace(value)
-		}
-	}
-	if id, _ := a.Metadata["id_token"].(string); id != "" {
-		if claims, err := codex.ParseJWTToken(id); err == nil {
-			return claims.CodexAuthInfo.ChatgptAccountID
-		}
-	}
-	return ""
+	return coreauth.CodexEffectiveAccountID(a)
 }
 
 func (e *SubscriptionQuotaError) Error() string { return "subscription quota read failed" }

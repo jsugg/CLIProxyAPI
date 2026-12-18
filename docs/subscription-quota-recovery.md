@@ -18,6 +18,17 @@ The first read is eligible one minute after the last state update, checked every
 concurrency. Failures increase the interval up to 30 minutes, and an upstream
 Retry-After can delay it further. Shutdown cancels the reads.
 
+When a Claude or Codex usage read fails with HTTP 401 (for example after an
+in-place subscription upgrade invalidates the previous access token before its
+scheduled expiry), the hub refreshes the OAuth credential once while fencing on
+its registration epoch and credential version, then retries the usage read once
+with the rotated token before reconciling routing cooldowns. Copilot usage reads
+use the GitHub OAuth `refresh_token` directly and do not trigger inference token
+refresh on 401. An explicit v8 single-credential refresh
+(`POST /v8/management/credentials/refresh`) on a quota-cooled account also
+performs a best-effort usage read and reconciles routing immediately when
+capacity is available.
+
 Successful quota reads release only quota blocks for which the returned usage
 proves capacity is available. Unknown, malformed, stale, or exhausted windows
 preserve the cooldown. A snapshot from before another rejection, credential

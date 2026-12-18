@@ -13,6 +13,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	codexauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -209,6 +210,11 @@ func (e *CodexExecutor) refreshLocked(ctx context.Context, auth *cliproxyauth.Au
 		if errUnmarshal := json.Unmarshal(existingBytes, &diskMap); errUnmarshal != nil || len(diskMap) == 0 {
 			return nil, fmt.Errorf("codex executor: invalid credential JSON in %s: %w", diskPath, errUnmarshal)
 		}
+		if expectedAcct, scoped := cliproxyauth.ExpectedCodexAccountIDFromContext(ctx); scoped {
+			if cliproxyauth.CodexEffectiveAccountID(&cliproxyauth.Auth{Provider: auth.Provider, Metadata: diskMap}) != expectedAcct {
+				return nil, cliproxyauth.ErrStaleSubscriptionObservation
+			}
+		}
 		diskBaseline = cloneSIWCMap(diskMap)
 		if siwcSub, okSub := diskMap["siwc"].(map[string]any); okSub {
 			diskBaseline["siwc"] = cloneSIWCMap(siwcSub)
@@ -318,6 +324,11 @@ func (e *CodexExecutor) refreshLocked(ctx context.Context, auth *cliproxyauth.Au
 
 	if !needOuter && !needSIWC {
 		if diskRotatedOuter || diskRotatedSIWC {
+			if expectedAcct, scoped := cliproxyauth.ExpectedCodexAccountIDFromContext(ctx); scoped {
+				if actualAcct := cliproxyauth.CodexEffectiveAccountID(auth); actualAcct != expectedAcct {
+					return nil, cliproxyauth.ErrStaleSubscriptionObservation
+				}
+			}
 			patch := codexauth.NewCredentialRefreshPatchWithDiskBaseline(beforeRefresh.Metadata, diskBaseline, auth.Metadata, diskRotatedOuter, diskRotatedSIWC)
 			patch.SetUpstreamRefreshed(false)
 			auth.CodexRefreshPatch = patch
@@ -486,10 +497,15 @@ func (e *CodexExecutor) refreshLocked(ctx context.Context, auth *cliproxyauth.Au
 		return nil, fmt.Errorf("codex executor: refresh failed")
 	}
 	if outerErr != nil {
-		log.Warnf("codex executor: SIWC token refreshed but outer token refresh failed for %s: %v", auth.ID, outerErr)
+		log.Warnf("codex executor: SIWC token refreshed but outer token refresh failed for %s: %s", auth.ID, logging.SafeErrorDiagnostic(outerErr))
 	}
 	if siwcErr != nil {
-		log.Warnf("codex executor: outer token refreshed but SIWC token refresh failed for %s: %v", auth.ID, siwcErr)
+		log.Warnf("codex executor: outer token refreshed but SIWC token refresh failed for %s: %s", auth.ID, logging.SafeErrorDiagnostic(siwcErr))
+	}
+	if expectedAcct, scoped := cliproxyauth.ExpectedCodexAccountIDFromContext(ctx); scoped {
+		if actualAcct := cliproxyauth.CodexEffectiveAccountID(auth); actualAcct != expectedAcct {
+			return nil, cliproxyauth.ErrStaleSubscriptionObservation
+		}
 	}
 
 	patch := codexauth.NewCredentialRefreshPatchWithDiskBaseline(beforeRefresh.Metadata, diskBaseline, auth.Metadata, outerRefreshed || diskRotatedOuter, siwcRefreshed || diskRotatedSIWC)
@@ -511,6 +527,12 @@ func (e *CodexExecutor) refreshLocked(ctx context.Context, auth *cliproxyauth.Au
 			return auth, fmt.Errorf("codex executor: invalid credential JSON in %s before write: %w", diskPath, errUnmarshal)
 		}
 		mergedDisk := patch.Apply(latestDisk)
+		if expectedAcct, scoped := cliproxyauth.ExpectedCodexAccountIDFromContext(ctx); scoped {
+			if cliproxyauth.CodexEffectiveAccountID(&cliproxyauth.Auth{Provider: auth.Provider, Metadata: latestDisk}) != expectedAcct ||
+				cliproxyauth.CodexEffectiveAccountID(&cliproxyauth.Auth{Provider: auth.Provider, Metadata: mergedDisk}) != expectedAcct {
+				return nil, cliproxyauth.ErrStaleSubscriptionObservation
+			}
+		}
 		if errWrite := codexauth.WriteJSONFileAtomic(diskPath, mergedDisk); errWrite != nil {
 			return auth, fmt.Errorf("codex executor: persist refreshed credentials to %s: %w", diskPath, errWrite)
 		}

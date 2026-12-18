@@ -1,6 +1,7 @@
 package claude
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -10,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	log "github.com/sirupsen/logrus"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -627,5 +630,43 @@ func TestUpdateTokenStoragePreservesAccountWhenRefreshOmitsIt(t *testing.T) {
 	}
 	if storage.OrganizationUUID != "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" || storage.OrganizationName != "Example Org" {
 		t.Fatalf("organization = %q/%q, want preserved", storage.OrganizationUUID, storage.OrganizationName)
+	}
+}
+
+func TestRefreshTokensWithRetrySanitizesWarningLog(t *testing.T) {
+	const syntheticSecret = "sk-ant-synthetic-secret-body-leak-999"
+	auth := &ClaudeAuth{
+		httpClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"error":"invalid_grant","error_description":"token rejected: ` + syntheticSecret + `"}`)),
+					Request:    req,
+				}, nil
+			}),
+		},
+	}
+
+	var buf bytes.Buffer
+	origOut := log.StandardLogger().Out
+	origLevel := log.StandardLogger().GetLevel()
+	log.SetOutput(&buf)
+	log.SetLevel(log.WarnLevel)
+	defer func() {
+		log.SetOutput(origOut)
+		log.SetLevel(origLevel)
+	}()
+
+	_, err := auth.RefreshTokensWithRetry(context.Background(), "rt-sanitize-log-test", 1)
+	if err == nil {
+		t.Fatal("expected refresh failure")
+	}
+	logged := buf.String()
+	if strings.Contains(logged, syntheticSecret) {
+		t.Fatalf("warning log leaked upstream body secret: %s", logged)
+	}
+	if !strings.Contains(logged, "oauth_error=invalid_grant") || !strings.Contains(logged, "status=400") {
+		t.Fatalf("warning log missing sanitized diagnostic fields: %s", logged)
 	}
 }

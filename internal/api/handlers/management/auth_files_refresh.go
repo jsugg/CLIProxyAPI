@@ -5,9 +5,12 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 // RefreshAuthFiles triggers active refresh for a single auth file or all auth files.
@@ -43,6 +46,13 @@ func (h *Handler) RefreshAuthFiles(c *gin.Context) {
 
 	if req.All {
 		results := h.authManager.ForceRefreshAll(ctx)
+		if c.GetBool(ConfigV8ContextKey) {
+			for i := range results {
+				if !results[i].Success && results[i].Error != "" {
+					results[i].Error = "credential_refresh_failed"
+				}
+			}
+		}
 		c.JSON(http.StatusOK, gin.H{
 			"ok":      true,
 			"results": results,
@@ -64,6 +74,12 @@ func (h *Handler) RefreshAuthFiles(c *gin.Context) {
 
 	refreshed, err := h.authManager.ForceRefreshAuth(ctx, targetAuth.ID)
 	if err != nil {
+		if c.GetBool(ConfigV8ContextKey) {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": "credential_refresh_failed",
+			})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error": err.Error(),
 		})
@@ -71,6 +87,15 @@ func (h *Handler) RefreshAuthFiles(c *gin.Context) {
 	}
 
 	if c.GetBool(ConfigV8ContextKey) {
+		if !h.authManager.HomeEnabled() && coreauth.SubscriptionQuotaNeedsRefresh(refreshed, time.Now()) {
+			if body, errQuota := helps.FetchSubscriptionQuota(ctx, h.cfg, refreshed); errQuota == nil {
+				if recovered, errReconcile := h.authManager.ReconcileSubscriptionQuota(ctx, refreshed, body); errReconcile == nil && recovered {
+					if latest, okLatest := h.authManager.GetByID(refreshed.ID); okLatest && latest != nil {
+						refreshed = latest
+					}
+				}
+			}
+		}
 		h.mu.Lock()
 		host := h.pluginHost
 		h.mu.Unlock()
