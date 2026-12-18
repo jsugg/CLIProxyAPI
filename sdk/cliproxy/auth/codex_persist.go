@@ -44,8 +44,12 @@ func PersistCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, e
 	switch {
 	case auth.CodexRefreshPatch != nil:
 		errRefresh := codex.WithFileLock(path, func() error {
+			expectedAcct, scoped := ExpectedCodexAccountIDFromContext(ctx)
 			existing, errRead := os.ReadFile(path)
 			if errRead != nil {
+				if scoped {
+					return ErrStaleSubscriptionObservation
+				}
 				if os.IsNotExist(errRead) {
 					if auth.Metadata == nil {
 						auth.Metadata = make(map[string]any)
@@ -57,10 +61,12 @@ func PersistCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, e
 				return fmt.Errorf("auth filestore: read refresh source failed: %w", errRead)
 			}
 			var diskMap map[string]any
-			if errUnmarshal := json.Unmarshal(existing, &diskMap); errUnmarshal != nil || diskMap == nil {
+			if errUnmarshal := json.Unmarshal(existing, &diskMap); errUnmarshal != nil || len(diskMap) == 0 {
+				if scoped {
+					return ErrStaleSubscriptionObservation
+				}
 				return fmt.Errorf("auth filestore: invalid refresh source JSON")
 			}
-			expectedAcct, scoped := ExpectedCodexAccountIDFromContext(ctx)
 			if scoped && CodexEffectiveAccountID(&Auth{Provider: "codex", Metadata: diskMap}) != expectedAcct {
 				return ErrStaleSubscriptionObservation
 			}
@@ -89,6 +95,22 @@ func PersistCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, e
 		if auth.Metadata == nil {
 			auth.Metadata = make(map[string]any)
 		}
+		if expectedAcct, scoped := ExpectedCodexAccountIDFromContext(ctx); scoped {
+			if CodexEffectiveAccountID(auth) != expectedAcct {
+				return true, ErrStaleSubscriptionObservation
+			}
+			existing, errRead := os.ReadFile(path)
+			if errRead != nil || len(existing) == 0 {
+				return true, ErrStaleSubscriptionObservation
+			}
+			var diskMap map[string]any
+			if errUnmarshal := json.Unmarshal(existing, &diskMap); errUnmarshal != nil || len(diskMap) == 0 {
+				return true, ErrStaleSubscriptionObservation
+			}
+			if CodexEffectiveAccountID(&Auth{Provider: "codex", Metadata: diskMap}) != expectedAcct {
+				return true, ErrStaleSubscriptionObservation
+			}
+		}
 		auth.Metadata["disabled"] = auth.Disabled
 		if storage, ok := auth.Storage.(*codex.CodexTokenStorage); ok && storage != nil {
 			clonedStorage := *storage
@@ -114,6 +136,9 @@ func PersistCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, e
 		auth.Metadata["disabled"] = auth.Disabled
 		errLock := codex.WithFileLock(path, func() error {
 			expectedAcct, scoped := ExpectedCodexAccountIDFromContext(ctx)
+			if scoped && CodexEffectiveAccountID(auth) != expectedAcct {
+				return ErrStaleSubscriptionObservation
+			}
 			existing, errRead := os.ReadFile(path)
 			if errRead == nil && len(existing) > 0 {
 				var diskMap map[string]any
@@ -132,11 +157,13 @@ func PersistCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, e
 					if raw, errMarshal := json.Marshal(auth.Metadata); errMarshal == nil && string(existing) == string(raw) {
 						return nil
 					}
+				} else if scoped {
+					return ErrStaleSubscriptionObservation
 				}
+			} else if scoped {
+				return ErrStaleSubscriptionObservation
 			} else if errRead != nil && !os.IsNotExist(errRead) {
 				return fmt.Errorf("auth filestore: read existing failed: %w", errRead)
-			} else if scoped && CodexEffectiveAccountID(auth) != expectedAcct {
-				return ErrStaleSubscriptionObservation
 			}
 			return codex.WriteJSONFileAtomic(path, auth.Metadata)
 		})

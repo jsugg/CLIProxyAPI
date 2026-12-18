@@ -2,11 +2,15 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
@@ -637,4 +641,79 @@ func TestCopilotEntitlementSurvivesSameGrantUpdate(t *testing.T) {
 	if err != nil || current.CopilotChatDisabled() {
 		t.Fatalf("replacement grant inherited denial: err=%v", err)
 	}
+}
+
+func TestPersistCodexAuthFileScopedRejectsMissingInvalidAndMismatchedDisk(t *testing.T) {
+	ctx := WithExpectedCodexAccountID(context.Background(), "acct-expected")
+	sources := []struct {
+		name    string
+		missing bool
+		content string
+	}{
+		{name: "missing", missing: true},
+		{name: "empty", content: ""},
+		{name: "empty_object", content: "{}"},
+		{name: "null", content: "null"},
+		{name: "malformed", content: "{bad"},
+		{name: "other_account", content: `{"type":"codex","account_id":"acct-other","access_token":"tok"}`},
+	}
+
+	for _, branch := range []string{"refresh_patch", "metadata_only"} {
+		for _, src := range sources {
+			t.Run(branch+"/"+src.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "codex.json")
+				if !src.missing {
+					if errWrite := os.WriteFile(path, []byte(src.content), 0o600); errWrite != nil {
+						t.Fatal(errWrite)
+					}
+				}
+				meta := map[string]any{
+					"type":          "codex",
+					"account_id":    "acct-expected",
+					"access_token":  "fresh-tok",
+					"refresh_token": "fresh-rt",
+				}
+				a := &Auth{ID: "codex.json", Provider: "codex", Metadata: meta}
+				if branch == "refresh_patch" {
+					a.CodexRefreshPatch = codex.NewCredentialRefreshPatch(meta, meta, true, false)
+				}
+				handled, errPersist := PersistCodexAuthFile(ctx, path, a)
+				if !handled || !errors.Is(errPersist, ErrStaleSubscriptionObservation) {
+					t.Fatalf("handled=%v err=%v, want true / ErrStaleSubscriptionObservation", handled, errPersist)
+				}
+				if src.missing {
+					if _, errStat := os.Stat(path); !os.IsNotExist(errStat) {
+						t.Fatalf("deleted file was recreated on scoped save: errStat=%v", errStat)
+					}
+				} else {
+					after, errRead := os.ReadFile(path)
+					if errRead != nil || string(after) != src.content {
+						t.Fatalf("disk file modified: got=%q want=%q err=%v", string(after), src.content, errRead)
+					}
+				}
+			})
+		}
+	}
+
+	// Metadata-only scoped save must also reject an outgoing auth whose account mismatches.
+	t.Run("metadata_only/outgoing_account_mismatch", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "codex.json")
+		orig := `{"type":"codex","account_id":"acct-expected","access_token":"old-tok"}`
+		if errWrite := os.WriteFile(path, []byte(orig), 0o600); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+		a := &Auth{
+			ID:       "codex.json",
+			Provider: "codex",
+			Metadata: map[string]any{"type": "codex", "account_id": "acct-wrong", "access_token": "wrong-tok"},
+		}
+		handled, errPersist := PersistCodexAuthFile(ctx, path, a)
+		if !handled || !errors.Is(errPersist, ErrStaleSubscriptionObservation) {
+			t.Fatalf("handled=%v err=%v, want true / ErrStaleSubscriptionObservation", handled, errPersist)
+		}
+		after, _ := os.ReadFile(path)
+		if string(after) != orig {
+			t.Fatalf("disk file modified: got=%q want=%q", string(after), orig)
+		}
+	})
 }
