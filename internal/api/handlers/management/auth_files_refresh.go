@@ -5,9 +5,12 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 // RefreshAuthFiles triggers active refresh for a single auth file or all auth files.
@@ -71,6 +74,15 @@ func (h *Handler) RefreshAuthFiles(c *gin.Context) {
 	}
 
 	if c.GetBool(ConfigV8ContextKey) {
+		if !h.authManager.HomeEnabled() && coreauth.SubscriptionQuotaNeedsRefresh(refreshed, time.Now()) {
+			if body, errQuota := helps.FetchSubscriptionQuota(ctx, h.cfg, refreshed); errQuota == nil {
+				if recovered, errReconcile := h.authManager.ReconcileSubscriptionQuota(ctx, refreshed, body); errReconcile == nil && recovered {
+					if latest, okLatest := h.authManager.GetByID(refreshed.ID); okLatest && latest != nil {
+						refreshed = latest
+					}
+				}
+			}
+		}
 		h.mu.Lock()
 		host := h.pluginHost
 		h.mu.Unlock()

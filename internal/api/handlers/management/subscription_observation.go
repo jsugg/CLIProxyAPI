@@ -60,7 +60,7 @@ func (h *Handler) ObserveSubscriptionQuota(c *gin.Context) {
 		quota, err = h.observeGoogleQuota(ctx, a)
 	case "claude", "codex", "copilot":
 		var body []byte
-		body, err = helps.FetchSubscriptionUsage(ctx, h.cfg, a)
+		a, body, err = h.fetchSubscriptionQuotaWithRefresh(ctx, a, true)
 		if err == nil {
 			quota, err = displaySubscriptionUsage(a.Provider, body)
 		}
@@ -72,7 +72,7 @@ func (h *Handler) ObserveSubscriptionQuota(c *gin.Context) {
 		return
 	}
 	current, exists := h.authManager.GetByID(a.ID)
-	if errors.Is(err, coreauth.ErrStaleSubscriptionObservation) || !exists || (a.Provider == "antigravity" && !sameGoogleQuotaGrant(a, current)) || !coreauth.SubscriptionObservationMatchesCredential(current, a) || current.Disabled || current.Status == coreauth.StatusDisabled || current.RequiresSignIn {
+	if errors.Is(err, coreauth.ErrStaleSubscriptionObservation) || !exists || (a.Provider == "antigravity" && !sameGoogleQuotaGrant(a, current)) || !coreauth.SubscriptionObservationMatchesCredential(current, a) || current.Disabled || current.Status == coreauth.StatusDisabled || (err == nil && current.RequiresSignIn) {
 		c.JSON(409, gin.H{"error": "credential_changed"})
 		return
 	}

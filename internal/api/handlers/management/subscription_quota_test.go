@@ -6,13 +6,17 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 type subscriptionTransport func(*http.Request) (*http.Response, error)
@@ -354,5 +358,277 @@ func TestCredentialQuotaObservationRejectsAccountScopeChange(t *testing.T) {
 				t.Fatalf("returned data for previous scope: %d %s", rec.Code, rec.Body.String())
 			}
 		})
+	}
+}
+
+type codexUpgradeRefreshExecutor struct {
+	refreshCnt atomic.Int32
+}
+
+func (e *codexUpgradeRefreshExecutor) Identifier() string { return "codex" }
+
+func (e *codexUpgradeRefreshExecutor) Refresh(_ context.Context, auth *coreauth.Auth) (*coreauth.Auth, error) {
+	e.refreshCnt.Add(1)
+	updated := auth.Clone()
+	if updated.Metadata == nil {
+		updated.Metadata = map[string]any{}
+	}
+	updated.Metadata["access_token"] = "secret-fresh-pro"
+	updated.Metadata["plan_type"] = "prolite"
+	updated.Metadata["expired"] = time.Now().Add(24 * time.Hour).Format(time.RFC3339)
+	return updated, nil
+}
+
+func (e *codexUpgradeRefreshExecutor) Execute(context.Context, *coreauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, nil
+}
+
+func (e *codexUpgradeRefreshExecutor) ExecuteStream(context.Context, *coreauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	return nil, nil
+}
+
+func (e *codexUpgradeRefreshExecutor) CountTokens(context.Context, *coreauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, nil
+}
+
+func (e *codexUpgradeRefreshExecutor) HttpRequest(context.Context, *coreauth.Auth, *http.Request) (*http.Response, error) {
+	return nil, nil
+}
+
+func TestSubscriptionQuotaEndpointsRefreshOn401AndRecover(t *testing.T) {
+	for _, endpoint := range []string{"observe", "cooldown_refresh"} {
+		t.Run(endpoint, func(t *testing.T) {
+			m := coreauth.NewManager(nil, nil, nil)
+			exec := &codexUpgradeRefreshExecutor{}
+			m.RegisterExecutor(exec)
+
+			a, err := m.Register(context.Background(), &coreauth.Auth{
+				ID:       t.Name(),
+				Provider: "codex",
+				Status:   coreauth.StatusActive,
+				Metadata: map[string]any{
+					"access_token":  "secret-stale-plus",
+					"refresh_token": "secret-rt",
+					"account_id":    "acct-1",
+					"plan_type":     "plus",
+					"expired":       time.Now().Add(9 * 24 * time.Hour).Format(time.RFC3339),
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			retry := 4 * time.Hour
+			m.MarkResult(context.Background(), coreauth.Result{
+				AuthID:          a.ID,
+				Provider:        "codex",
+				Model:           "gpt-6.2-sol",
+				CredentialScope: true,
+				RetryAfter:      &retry,
+				Error:           &coreauth.Error{HTTPStatus: 429},
+			})
+
+			resetAt := time.Now().Add(7 * 24 * time.Hour).Unix()
+			var usageCalls atomic.Int32
+			rt := subscriptionTransport(func(r *http.Request) (*http.Response, error) {
+				usageCalls.Add(1)
+				if r.Header.Get("Authorization") == "Bearer secret-stale-plus" {
+					return &http.Response{
+						StatusCode: http.StatusUnauthorized,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"token_expired"}}`)),
+					}, nil
+				}
+				if r.Header.Get("Authorization") != "Bearer secret-fresh-pro" {
+					t.Fatalf("unexpected Authorization header on retry: %q", r.Header.Get("Authorization"))
+				}
+				body := fmt.Sprintf(`{"plan_type":"prolite","rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":604800,"reset_after_seconds":604800,"reset_at":%d}}}`, resetAt)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			})
+
+			h := NewHandlerWithoutConfigFilePath(&config.Config{}, m)
+			var rec *httptest.ResponseRecorder
+			if endpoint == "observe" {
+				rec = requestObservation(t, h, a.EnsureIndex(), rt)
+			} else {
+				rec = httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v8/management/routing/cooldown/refresh", strings.NewReader(`{"auth_index":"`+a.EnsureIndex()+`"}`))
+				c.Request.Header.Set("Content-Type", "application/json")
+				c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), "cliproxy.roundtripper", http.RoundTripper(rt)))
+				h.RefreshSubscriptionQuota(c)
+			}
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			if strings.Contains(rec.Body.String(), "secret") {
+				t.Fatalf("response leaked credential: %s", rec.Body.String())
+			}
+			if exec.refreshCnt.Load() != 1 || usageCalls.Load() != 2 {
+				t.Fatalf("refresh=%d usage=%d, want 1/2", exec.refreshCnt.Load(), usageCalls.Load())
+			}
+			if endpoint == "observe" && !strings.Contains(rec.Body.String(), `"plan_type":"prolite"`) {
+				t.Fatalf("missing refreshed plan_type in observation: %s", rec.Body.String())
+			}
+			if endpoint == "cooldown_refresh" && !strings.Contains(rec.Body.String(), `"recovered":true`) {
+				t.Fatalf("expected recovered=true: %s", rec.Body.String())
+			}
+			stored, _ := m.GetByID(a.ID)
+			if stored.Quota.Exceeded || stored.Unavailable || stored.Status != coreauth.StatusActive {
+				t.Fatalf("stored auth did not clear cooldown: status=%s unavailable=%v quota=%+v", stored.Status, stored.Unavailable, stored.Quota)
+			}
+		})
+	}
+}
+
+func TestRefreshAuthFilesV8ReconcilesCooledSubscriptionQuota(t *testing.T) {
+	authDir := t.TempDir()
+	cooledPath := filepath.Join(authDir, "codex-cooled.json")
+	healthyPath := filepath.Join(authDir, "codex-healthy.json")
+	if errWrite := os.WriteFile(cooledPath, []byte(`{"type":"codex","access_token":"secret-stale-plus","refresh_token":"secret-rt"}`), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	if errWrite := os.WriteFile(healthyPath, []byte(`{"type":"codex","access_token":"secret-ok","refresh_token":"secret-rt-2"}`), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+
+	m := coreauth.NewManager(nil, nil, nil)
+	exec := &codexUpgradeRefreshExecutor{}
+	m.RegisterExecutor(exec)
+
+	cooled, err := m.Register(context.Background(), &coreauth.Auth{
+		ID:         "codex-cooled.json",
+		FileName:   "codex-cooled.json",
+		Provider:   "codex",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"path": cooledPath, "source": cooledPath},
+		Metadata: map[string]any{
+			"type":          "codex",
+			"access_token":  "secret-stale-plus",
+			"refresh_token": "secret-rt",
+			"account_id":    "acct-1",
+			"plan_type":     "plus",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	healthy, err := m.Register(context.Background(), &coreauth.Auth{
+		ID:         "codex-healthy.json",
+		FileName:   "codex-healthy.json",
+		Provider:   "codex",
+		Status:     coreauth.StatusActive,
+		Attributes: map[string]string{"path": healthyPath, "source": healthyPath},
+		Metadata: map[string]any{
+			"type":          "codex",
+			"access_token":  "secret-ok",
+			"refresh_token": "secret-rt-2",
+			"account_id":    "acct-2",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry := 4 * time.Hour
+	m.MarkResult(context.Background(), coreauth.Result{
+		AuthID:          cooled.ID,
+		Provider:        "codex",
+		Model:           "gpt-6.2-sol",
+		CredentialScope: true,
+		RetryAfter:      &retry,
+		Error:           &coreauth.Error{HTTPStatus: 429},
+	})
+
+	resetAt := time.Now().Add(7 * 24 * time.Hour).Unix()
+	var usageCalls atomic.Int32
+	rt := subscriptionTransport(func(r *http.Request) (*http.Response, error) {
+		usageCalls.Add(1)
+		if r.Header.Get("Authorization") != "Bearer secret-fresh-pro" {
+			t.Fatalf("unexpected Authorization on post-refresh quota read: %q", r.Header.Get("Authorization"))
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(fmt.Sprintf(`{"plan_type":"prolite","rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":604800,"reset_after_seconds":604800,"reset_at":%d}}}`, resetAt))),
+		}, nil
+	})
+
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, m)
+	invokeV8Refresh := func(name string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Set(ConfigV8ContextKey, true)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v8/management/credentials/refresh", strings.NewReader(`{"name":"`+name+`"}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), "cliproxy.roundtripper", http.RoundTripper(rt)))
+		h.RefreshAuthFiles(c)
+		return rec
+	}
+
+	// 1. Healthy credential refresh must not trigger an extra quota probe.
+	recHealthy := invokeV8Refresh(healthy.FileName)
+	if recHealthy.Code != http.StatusOK || usageCalls.Load() != 0 {
+		t.Fatalf("healthy refresh status=%d usageCalls=%d body=%s", recHealthy.Code, usageCalls.Load(), recHealthy.Body.String())
+	}
+
+	// 2. Cooled credential refresh must probe and immediately clear the stale cooldown.
+	recCooled := invokeV8Refresh(cooled.FileName)
+	if recCooled.Code != http.StatusOK {
+		t.Fatalf("cooled refresh status=%d body=%s", recCooled.Code, recCooled.Body.String())
+	}
+	if usageCalls.Load() != 1 {
+		t.Fatalf("usageCalls=%d, want 1", usageCalls.Load())
+	}
+	if !strings.Contains(recCooled.Body.String(), `"quota_blocked":false`) || !strings.Contains(recCooled.Body.String(), `"status":"active"`) {
+		t.Fatalf("v8 refresh response still shows blocked credential: %s", recCooled.Body.String())
+	}
+	stored, _ := m.GetByID(cooled.ID)
+	if stored.Quota.Exceeded || stored.Unavailable || stored.Status != coreauth.StatusActive {
+		t.Fatalf("cooled credential did not clear cooldown on v8 refresh: status=%s unavailable=%v quota=%+v", stored.Status, stored.Unavailable, stored.Quota)
+	}
+}
+
+func TestObserveSubscriptionQuota401TerminalRefreshReturnsBadGateway(t *testing.T) {
+	m := coreauth.NewManager(nil, nil, nil)
+	exec := &failingRefreshManagementExecutor{
+		provider: "codex",
+		err:      &coreauth.Error{Code: "invalid_grant", HTTPStatus: http.StatusBadRequest, Message: "invalid_grant"},
+	}
+	m.RegisterExecutor(exec)
+
+	a, err := m.Register(context.Background(), &coreauth.Auth{
+		ID:       t.Name(),
+		Provider: "codex",
+		Status:   coreauth.StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "secret-stale",
+			"refresh_token": "secret-dead-rt",
+			"account_id":    "acct-1",
+			"expired":       time.Now().Add(24 * time.Hour).Format(time.RFC3339),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandlerWithoutConfigFilePath(&config.Config{}, m)
+	rt := subscriptionTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"token_expired"}}`)),
+		}, nil
+	})
+
+	rec := requestObservation(t, h, a.EnsureIndex(), rt)
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), `"upstream_status":401`) {
+		t.Fatalf("expected 502 with upstream_status=401, got %d %s", rec.Code, rec.Body.String())
+	}
+	stored, _ := m.GetByID(a.ID)
+	if !stored.RequiresSignIn {
+		t.Fatalf("expected RequiresSignIn=true after terminal refresh failure")
 	}
 }

@@ -424,6 +424,62 @@ func SubscriptionObservationMatchesCredential(a, base *Auth) bool {
 	return a.CredentialVersion == base.CredentialVersion && !CredentialsChanged(a, base)
 }
 
+// CanRefreshSubscriptionQuotaAuth reports whether a subscription usage 401 on this
+// credential can be retried after rotating its OAuth access token. Copilot usage
+// reads authenticate with the GitHub refresh_token directly and are excluded.
+func CanRefreshSubscriptionQuotaAuth(a *Auth) bool {
+	if a == nil || (a.Provider != "claude" && a.Provider != "codex") || a.Disabled || a.Status == StatusDisabled || a.RequiresSignIn || hasUnauthorizedAuthFailure(a) {
+		return false
+	}
+	if strings.TrimSpace(a.Attributes["api_key"]) != "" || strings.TrimSpace(a.Attributes["base_url"]) != "" {
+		return false
+	}
+	return authMetadataString(a, "access_token") != "" && authRefreshToken(a) != ""
+}
+
+// SubscriptionQuotaTokenRotated reports whether a refresh rotated the OAuth
+// access token for the same credential registration and account scope.
+func SubscriptionQuotaTokenRotated(before, after *Auth) bool {
+	if before == nil || after == nil || after.ID != before.ID || after.Provider != before.Provider || after.RegistrationEpoch != before.RegistrationEpoch {
+		return false
+	}
+	if after.Disabled || after.Status == StatusDisabled || after.RequiresSignIn || hasUnauthorizedAuthFailure(after) {
+		return false
+	}
+	if after.Provider == "codex" && (authMetadataString(after, "account_id") != authMetadataString(before, "account_id") || authMetadataString(after, "chatgpt_account_id") != authMetadataString(before, "chatgpt_account_id")) {
+		return false
+	}
+	oldToken := authMetadataString(before, "access_token")
+	newToken := authMetadataString(after, "access_token")
+	return newToken != "" && newToken != oldToken
+}
+
+// RefreshSubscriptionQuotaAuth refreshes a Claude or Codex OAuth credential whose
+// access token was rejected with 401 by a subscription usage read. It fences on
+// registration epoch and credential version so a replaced credential is never
+// overwritten.
+func (m *Manager) RefreshSubscriptionQuotaAuth(ctx context.Context, base *Auth) (*Auth, error) {
+	if m == nil || base == nil || m.HomeEnabled() || !CanRefreshSubscriptionQuotaAuth(base) {
+		return nil, errors.New("subscription quota refresh unavailable")
+	}
+	failedToken := authMetadataString(base, "access_token")
+	refreshed, errRefresh := m.refreshAuthForRequestAtVersion(ctx, base.ID, failedToken, base.RegistrationEpoch, base.CredentialVersion)
+	if errRefresh != nil {
+		if errors.Is(errRefresh, errVerifyCredentialRemoved) || errors.Is(errRefresh, errVerifyCredentialSuperseded) {
+			return nil, ErrStaleSubscriptionObservation
+		}
+		return nil, errRefresh
+	}
+	if refreshed == nil {
+		return nil, ErrStaleSubscriptionObservation
+	}
+	if refreshed.RegistrationEpoch != base.RegistrationEpoch ||
+		(refreshed.Provider == "codex" && (authMetadataString(refreshed, "account_id") != authMetadataString(base, "account_id") || authMetadataString(refreshed, "chatgpt_account_id") != authMetadataString(base, "chatgpt_account_id"))) {
+		return nil, ErrStaleSubscriptionObservation
+	}
+	return refreshed, nil
+}
+
 // ErrStaleSubscriptionObservation means the grant or routing state changed during the read.
 var ErrStaleSubscriptionObservation = errors.New("stale subscription observation")
 
