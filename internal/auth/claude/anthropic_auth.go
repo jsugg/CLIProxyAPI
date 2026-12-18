@@ -15,6 +15,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/sync/singleflight"
 )
@@ -611,7 +612,7 @@ func (o *ClaudeAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken
 	}
 	profile, errProfile := o.FetchOAuthProfile(ctx, tokenResp.AccessToken)
 	if errProfile != nil {
-		log.Warnf("fetch Claude OAuth profile after refresh: %v", errProfile)
+		log.Warnf("fetch Claude OAuth profile after refresh: %s", logging.SafeErrorDiagnostic(errProfile))
 		return tokenData, nil
 	}
 	tokenData.Email = profile.Account.Email
@@ -683,7 +684,7 @@ func (o *ClaudeAuth) RefreshTokensWithRetry(ctx context.Context, refreshToken st
 		}
 
 		lastErr = err
-		log.Warnf("Token refresh attempt %d failed: %v", attempt+1, err)
+		log.Warnf("Token refresh attempt %d failed: %s", attempt+1, logging.SafeErrorDiagnostic(err))
 		if !isClaudeRefreshRetryable(err) {
 			break
 		}

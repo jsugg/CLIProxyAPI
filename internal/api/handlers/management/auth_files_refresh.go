@@ -46,6 +46,13 @@ func (h *Handler) RefreshAuthFiles(c *gin.Context) {
 
 	if req.All {
 		results := h.authManager.ForceRefreshAll(ctx)
+		if c.GetBool(ConfigV8ContextKey) {
+			for i := range results {
+				if !results[i].Success && results[i].Error != "" {
+					results[i].Error = "credential_refresh_failed"
+				}
+			}
+		}
 		c.JSON(http.StatusOK, gin.H{
 			"ok":      true,
 			"results": results,
@@ -67,6 +74,12 @@ func (h *Handler) RefreshAuthFiles(c *gin.Context) {
 
 	refreshed, err := h.authManager.ForceRefreshAuth(ctx, targetAuth.ID)
 	if err != nil {
+		if c.GetBool(ConfigV8ContextKey) {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": "credential_refresh_failed",
+			})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error": err.Error(),
 		})

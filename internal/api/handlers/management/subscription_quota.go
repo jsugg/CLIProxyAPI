@@ -157,8 +157,12 @@ func (h *Handler) RefreshSubscriptionQuota(c *gin.Context) {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "provider quota could not be refreshed"})
 		return
 	}
-	recovered, errReconcile := h.authManager.ReconcileSubscriptionQuota(c.Request.Context(), a, body)
+	recovered, errReconcile := h.authManager.ReconcileCredentialQuotaObservation(c.Request.Context(), a, body)
 	if errReconcile != nil {
+		if errors.Is(errReconcile, coreauth.ErrStaleSubscriptionObservation) {
+			c.JSON(http.StatusConflict, gin.H{"error": "credential_changed"})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "quota recovery could not be saved"})
 		return
 	}

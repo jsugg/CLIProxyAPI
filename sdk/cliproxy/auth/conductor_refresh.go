@@ -1537,11 +1537,19 @@ var (
 	errVerifyCredentialSuperseded = errors.New("credential superseded before or during refresh")
 )
 
+type refreshRequestOptions struct {
+	subscriptionQuotaBase *Auth
+}
+
 func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAccessToken string, registrationEpoch uint64) (*Auth, error) {
 	return m.refreshAuthForRequestAtVersion(ctx, id, failedAccessToken, registrationEpoch, 0)
 }
 
 func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failedAccessToken string, registrationEpoch, credentialVersion uint64) (*Auth, error) {
+	return m.refreshAuthForRequestWithOptions(ctx, id, failedAccessToken, registrationEpoch, credentialVersion, refreshRequestOptions{})
+}
+
+func (m *Manager) refreshAuthForRequestWithOptions(ctx context.Context, id, failedAccessToken string, registrationEpoch, credentialVersion uint64, opts refreshRequestOptions) (*Auth, error) {
 	if m == nil {
 		return nil, errors.New("auth manager is nil")
 	}
@@ -1567,16 +1575,66 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	}
 	defer releaseRefresh()
 
-	m.mu.RLock()
-	auth := m.auths[id].Clone()
+	var auth *Auth
 	var exec ProviderExecutor
-	store := m.store
-	if auth != nil {
-		// Use the same effective provider key as request execution so OpenAI-compat
-		// auths registered under namespaced keys still resolve for refresh.
+	var store Store
+	if opts.subscriptionQuotaBase != nil {
+		releaseMutation, errMutation := m.lockAuthMutationContext(ctx, id)
+		if errMutation != nil {
+			return nil, errMutation
+		}
+		nowCheck := time.Now()
+		m.mu.Lock()
+		current := m.auths[id]
+		store = m.store
+		if current == nil {
+			m.mu.Unlock()
+			releaseMutation()
+			return nil, errVerifyCredentialRemoved
+		}
+		if m.HomeEnabled() {
+			m.mu.Unlock()
+			releaseMutation()
+			return nil, errors.New("subscription quota refresh unavailable")
+		}
+		if (registrationEpoch != 0 && current.RegistrationEpoch != registrationEpoch) ||
+			(credentialVersion != 0 && current.CredentialVersion != credentialVersion) ||
+			!CanRefreshSubscriptionQuotaAuth(current) ||
+			!sameCodexAccountScope(current, opts.subscriptionQuotaBase) {
+			m.mu.Unlock()
+			releaseMutation()
+			return nil, errVerifyCredentialSuperseded
+		}
+		if current.RefreshError != nil && current.NextRefreshAfter.After(nowCheck) {
+			refreshErr := current.RefreshError.Clone()
+			m.mu.Unlock()
+			releaseMutation()
+			return nil, refreshErr
+		}
+		if failedAccessToken != "" && recordRejectedTokenOnAuth(current, failedAccessToken) {
+			current.Generation++
+			current.UpdatedAt = nowCheck
+			m.auths[id] = current
+			m.notifyAuthChangeLocked(id)
+			if m.scheduler != nil {
+				m.scheduler.upsertAuth(current.Clone())
+			}
+		}
+		auth = current.Clone()
 		exec, _ = m.executorLocked(executorKeyFromAuth(auth))
+		m.mu.Unlock()
+		releaseMutation()
+	} else {
+		m.mu.RLock()
+		auth = m.auths[id].Clone()
+		store = m.store
+		if auth != nil {
+			// Use the same effective provider key as request execution so OpenAI-compat
+			// auths registered under namespaced keys still resolve for refresh.
+			exec, _ = m.executorLocked(executorKeyFromAuth(auth))
+		}
+		m.mu.RUnlock()
 	}
-	m.mu.RUnlock()
 	if auth == nil {
 		if credentialVersion != 0 {
 			return nil, errVerifyCredentialRemoved
@@ -1608,8 +1666,9 @@ func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failed
 	if credentialVersion != 0 && auth.CredentialVersion != credentialVersion {
 		return nil, errVerifyCredentialSuperseded
 	}
-	if credentialVersion != 0 && failedAccessToken != "" {
+	if opts.subscriptionQuotaBase == nil && credentialVersion != 0 && failedAccessToken != "" {
 		m.markRejectedAccessToken(id, failedAccessToken)
+		recordRejectedTokenOnAuth(auth, failedAccessToken)
 	}
 	if hasDisabledInvalidGrantFailure(auth) && !forceRefresh {
 		return nil, errors.New("auth is disabled with invalid grant")

@@ -9,10 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -630,5 +633,381 @@ func TestObserveSubscriptionQuota401TerminalRefreshReturnsBadGateway(t *testing.
 	stored, _ := m.GetByID(a.ID)
 	if !stored.RequiresSignIn {
 		t.Fatalf("expected RequiresSignIn=true after terminal refresh failure")
+	}
+}
+
+type customRefreshExecutor struct {
+	provider   string
+	refreshCnt atomic.Int32
+	fn         func(context.Context, *coreauth.Auth) (*coreauth.Auth, error)
+}
+
+func (e *customRefreshExecutor) Identifier() string { return e.provider }
+
+func (e *customRefreshExecutor) Refresh(ctx context.Context, auth *coreauth.Auth) (*coreauth.Auth, error) {
+	e.refreshCnt.Add(1)
+	return e.fn(ctx, auth)
+}
+
+func (e *customRefreshExecutor) Execute(context.Context, *coreauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, nil
+}
+
+func (e *customRefreshExecutor) ExecuteStream(context.Context, *coreauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	return nil, nil
+}
+
+func (e *customRefreshExecutor) CountTokens(context.Context, *coreauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, nil
+}
+
+func (e *customRefreshExecutor) HttpRequest(context.Context, *coreauth.Auth, *http.Request) (*http.Response, error) {
+	return nil, nil
+}
+
+func makeManagementCodexIDToken(accountID string) string {
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`))
+	payload, _ := json.Marshal(map[string]any{
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": accountID,
+		},
+	})
+	return hdr + "." + base64.RawURLEncoding.EncodeToString(payload) + "."
+}
+
+func TestSubscriptionQuota401LiveEligibilityAndAccountScopeRecheck(t *testing.T) {
+	for _, mutation := range []string{"disable", "account_id_only"} {
+		t.Run(mutation, func(t *testing.T) {
+			m := coreauth.NewManager(nil, nil, nil)
+			exec := &customRefreshExecutor{
+				provider: "codex",
+				fn: func(_ context.Context, auth *coreauth.Auth) (*coreauth.Auth, error) {
+					updated := auth.Clone()
+					updated.Metadata["access_token"] = "should-not-rotate"
+					return updated, nil
+				},
+			}
+			m.RegisterExecutor(exec)
+
+			a, err := m.Register(context.Background(), &coreauth.Auth{
+				ID:       t.Name(),
+				Provider: "codex",
+				Status:   coreauth.StatusActive,
+				Metadata: map[string]any{
+					"access_token":  "stale-tok",
+					"refresh_token": "rt-1",
+					"account_id":    "acct-before",
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := NewHandlerWithoutConfigFilePath(&config.Config{}, m)
+			rt := subscriptionTransport(func(*http.Request) (*http.Response, error) {
+				// Mutate live credential without changing secret tokens (CredentialVersion stays intact).
+				cur, _ := m.GetByID(a.ID)
+				edited := cur.Clone()
+				if mutation == "disable" {
+					edited.Disabled = true
+					edited.Status = coreauth.StatusDisabled
+				} else {
+					edited.Metadata["account_id"] = "acct-after"
+				}
+				if _, errUpd := m.Update(context.Background(), edited); errUpd != nil {
+					t.Fatal(errUpd)
+				}
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"token_expired"}}`)),
+				}, nil
+			})
+
+			rec := requestObservation(t, h, a.EnsureIndex(), rt)
+			if rec.Code != http.StatusConflict {
+				t.Fatalf("expected 409 credential_changed, got %d %s", rec.Code, rec.Body.String())
+			}
+			if exec.refreshCnt.Load() != 0 {
+				t.Fatalf("refresh was called %d times despite %s mutation", exec.refreshCnt.Load(), mutation)
+			}
+		})
+	}
+}
+
+func TestSubscriptionQuota401CodexAccountAliasBackfillVsAccountChange(t *testing.T) {
+	resetAt := time.Now().Add(7 * 24 * time.Hour).Unix()
+	okUsage := fmt.Sprintf(`{"plan_type":"prolite","rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":604800,"reset_after_seconds":604800,"reset_at":%d}}}`, resetAt)
+
+	cases := []struct {
+		name           string
+		initialMeta    map[string]any
+		refreshedAcct  string
+		wantStatusCode int
+		wantRecovered  bool
+	}{
+		{
+			name: "backfill account_id from chatgpt_account_id succeeds",
+			initialMeta: map[string]any{
+				"access_token":       "stale-plus",
+				"refresh_token":      "rt-1",
+				"chatgpt_account_id": "acct-same",
+			},
+			refreshedAcct:  "acct-same",
+			wantStatusCode: http.StatusOK,
+			wantRecovered:  true,
+		},
+		{
+			name: "backfill account_id from id_token claim succeeds",
+			initialMeta: map[string]any{
+				"access_token":  "stale-plus",
+				"refresh_token": "rt-2",
+				"id_token":      makeManagementCodexIDToken("acct-jwt"),
+			},
+			refreshedAcct:  "acct-jwt",
+			wantStatusCode: http.StatusOK,
+			wantRecovered:  true,
+		},
+		{
+			name: "genuine account change returns 409",
+			initialMeta: map[string]any{
+				"access_token":       "stale-plus",
+				"refresh_token":      "rt-3",
+				"chatgpt_account_id": "acct-old",
+			},
+			refreshedAcct:  "acct-different",
+			wantStatusCode: http.StatusConflict,
+			wantRecovered:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := coreauth.NewManager(nil, nil, nil)
+			exec := &customRefreshExecutor{
+				provider: "codex",
+				fn: func(_ context.Context, auth *coreauth.Auth) (*coreauth.Auth, error) {
+					updated := auth.Clone()
+					updated.Metadata["access_token"] = "fresh-pro"
+					updated.Metadata["account_id"] = tc.refreshedAcct
+					return updated, nil
+				},
+			}
+			m.RegisterExecutor(exec)
+
+			a, err := m.Register(context.Background(), &coreauth.Auth{
+				ID:       t.Name(),
+				Provider: "codex",
+				Status:   coreauth.StatusActive,
+				Metadata: tc.initialMeta,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			retry := 4 * time.Hour
+			m.MarkResult(context.Background(), coreauth.Result{
+				AuthID:          a.ID,
+				Provider:        "codex",
+				Model:           "gpt-6.2-sol",
+				CredentialScope: true,
+				RetryAfter:      &retry,
+				Error:           &coreauth.Error{HTTPStatus: 429},
+			})
+
+			rt := subscriptionTransport(func(r *http.Request) (*http.Response, error) {
+				if r.Header.Get("Authorization") == "Bearer stale-plus" {
+					return &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(okUsage))}, nil
+			})
+			h := NewHandlerWithoutConfigFilePath(&config.Config{}, m)
+			rec := requestObservation(t, h, a.EnsureIndex(), rt)
+			if rec.Code != tc.wantStatusCode {
+				t.Fatalf("status=%d want %d body=%s", rec.Code, tc.wantStatusCode, rec.Body.String())
+			}
+			stored, _ := m.GetByID(a.ID)
+			if tc.wantRecovered && (stored.Quota.Exceeded || stored.Unavailable) {
+				t.Fatalf("expected cooldown cleared after alias backfill: unavailable=%v quota=%+v", stored.Unavailable, stored.Quota)
+			}
+			if !tc.wantRecovered && !stored.Quota.Exceeded {
+				t.Fatalf("expected cooldown preserved on account change")
+			}
+		})
+	}
+}
+
+func TestSubscriptionQuota401HonorsTransientRefreshBackoff(t *testing.T) {
+	m := coreauth.NewManager(nil, nil, nil)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	exec := &customRefreshExecutor{
+		provider: "codex",
+		fn: func(_ context.Context, _ *coreauth.Auth) (*coreauth.Auth, error) {
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			<-release
+			return nil, &coreauth.Error{Code: "upstream_unavailable", HTTPStatus: http.StatusServiceUnavailable, Message: "temporary failure"}
+		},
+	}
+	m.RegisterExecutor(exec)
+
+	a, err := m.Register(context.Background(), &coreauth.Auth{
+		ID:               t.Name(),
+		Provider:         "codex",
+		Status:           coreauth.StatusActive,
+		NextRefreshAfter: time.Now().Add(48 * time.Hour), // ordinary future expiry schedule must NOT block first 401
+		Metadata: map[string]any{
+			"access_token":  "stale-tok",
+			"refresh_token": "rt-transient",
+			"account_id":    "acct-1",
+			"expired":       time.Now().Add(48 * time.Hour).Format(time.RFC3339),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandlerWithoutConfigFilePath(&config.Config{}, m)
+	rt := subscriptionTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+	})
+
+	// Launch two concurrent quota 401 requests: first runs refresh, second serializes behind it and must honor backoff.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	rec1 := httptest.NewRecorder()
+	rec2 := httptest.NewRecorder()
+	go func() {
+		defer wg.Done()
+		c, _ := gin.CreateTestContext(rec1)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v8/management/credentials/quota", strings.NewReader(`{"auth_index":"`+a.EnsureIndex()+`"}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), "cliproxy.roundtripper", http.RoundTripper(rt)))
+		h.ObserveSubscriptionQuota(c)
+	}()
+	<-started
+	go func() {
+		defer wg.Done()
+		c, _ := gin.CreateTestContext(rec2)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v8/management/credentials/quota", strings.NewReader(`{"auth_index":"`+a.EnsureIndex()+`"}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), "cliproxy.roundtripper", http.RoundTripper(rt)))
+		h.ObserveSubscriptionQuota(c)
+	}()
+	// Give the second request time to reach the refresh lock before releasing the first refresh.
+	time.Sleep(30 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	// A third sequential request while NextRefreshAfter is still in the future must also honor backoff.
+	rec3 := requestObservation(t, h, a.EnsureIndex(), rt)
+	if rec1.Code != http.StatusBadGateway || rec2.Code != http.StatusBadGateway || rec3.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on all three transient failures: %d %d %d", rec1.Code, rec2.Code, rec3.Code)
+	}
+	if exec.refreshCnt.Load() != 1 {
+		t.Fatalf("refreshCnt = %d, want 1 (subsequent/concurrent callers bypassed transient backoff)", exec.refreshCnt.Load())
+	}
+}
+
+func TestRefreshSubscriptionQuotaReturns409OnCredentialChangeDuringRetryGET(t *testing.T) {
+	m := coreauth.NewManager(nil, nil, nil)
+	exec := &codexUpgradeRefreshExecutor{}
+	m.RegisterExecutor(exec)
+
+	a, err := m.Register(context.Background(), &coreauth.Auth{
+		ID:       t.Name(),
+		Provider: "codex",
+		Status:   coreauth.StatusActive,
+		Metadata: map[string]any{
+			"access_token":  "secret-stale-plus",
+			"refresh_token": "secret-rt",
+			"account_id":    "acct-1",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry := 4 * time.Hour
+	m.MarkResult(context.Background(), coreauth.Result{
+		AuthID:          a.ID,
+		Provider:        "codex",
+		Model:           "gpt-6.2-sol",
+		CredentialScope: true,
+		RetryAfter:      &retry,
+		Error:           &coreauth.Error{HTTPStatus: 429},
+	})
+
+	resetAt := time.Now().Add(7 * 24 * time.Hour).Unix()
+	rt := subscriptionTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("Authorization") == "Bearer secret-stale-plus" {
+			return &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+		}
+		// Replace credential while the retry GET is in flight.
+		cur, _ := m.GetByID(a.ID)
+		replaced := cur.Clone()
+		replaced.Metadata["access_token"] = "concurrent-replacement-token"
+		if _, errUpd := m.Update(context.Background(), replaced); errUpd != nil {
+			t.Fatal(errUpd)
+		}
+		body := fmt.Sprintf(`{"plan_type":"prolite","rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":604800,"reset_after_seconds":604800,"reset_at":%d}}}`, resetAt)
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+
+	h := NewHandlerWithoutConfigFilePath(&config.Config{}, m)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v8/management/routing/cooldown/refresh", strings.NewReader(`{"auth_index":"`+a.EnsureIndex()+`"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), "cliproxy.roundtripper", http.RoundTripper(rt)))
+	h.RefreshSubscriptionQuota(c)
+
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"credential_changed"`) {
+		t.Fatalf("expected 409 credential_changed when auth changed during retry GET, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRefreshAuthFilesV8RedactsProviderErrorSecrets(t *testing.T) {
+	const syntheticSecret = "tok-synthetic-upstream-secret-777"
+	m := coreauth.NewManager(nil, nil, nil)
+	exec := &customRefreshExecutor{
+		provider: "codex",
+		fn: func(_ context.Context, _ *coreauth.Auth) (*coreauth.Auth, error) {
+			return nil, fmt.Errorf(`token refresh failed with status 400: {"error":"invalid_grant","secret":"%s"}`, syntheticSecret)
+		},
+	}
+	m.RegisterExecutor(exec)
+
+	_, err := m.Register(context.Background(), &coreauth.Auth{
+		ID:       "codex-err.json",
+		FileName: "codex-err.json",
+		Provider: "codex",
+		Status:   coreauth.StatusActive,
+		Metadata: map[string]any{"access_token": "tok-1", "refresh_token": "rt-1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandlerWithoutConfigFilePath(&config.Config{}, m)
+
+	// Single credential refresh on v8 returns stable error code and never leaks raw body.
+	recSingle := httptest.NewRecorder()
+	cSingle, _ := gin.CreateTestContext(recSingle)
+	cSingle.Set(ConfigV8ContextKey, true)
+	cSingle.Request = httptest.NewRequest(http.MethodPost, "/v8/management/credentials/refresh", strings.NewReader(`{"name":"codex-err.json"}`))
+	cSingle.Request.Header.Set("Content-Type", "application/json")
+	h.RefreshAuthFiles(cSingle)
+	if recSingle.Code != http.StatusInternalServerError || !strings.Contains(recSingle.Body.String(), `"credential_refresh_failed"`) || strings.Contains(recSingle.Body.String(), syntheticSecret) {
+		t.Fatalf("v8 single refresh error response = %d %s", recSingle.Code, recSingle.Body.String())
+	}
+
+	// Bulk refresh on v8 also redacts raw error bodies.
+	recAll := httptest.NewRecorder()
+	cAll, _ := gin.CreateTestContext(recAll)
+	cAll.Set(ConfigV8ContextKey, true)
+	cAll.Request = httptest.NewRequest(http.MethodPost, "/v8/management/credentials/refresh?all=true", nil)
+	h.RefreshAuthFiles(cAll)
+	if recAll.Code != http.StatusOK || !strings.Contains(recAll.Body.String(), `"credential_refresh_failed"`) || strings.Contains(recAll.Body.String(), syntheticSecret) {
+		t.Fatalf("v8 bulk refresh error response = %d %s", recAll.Code, recAll.Body.String())
 	}
 }

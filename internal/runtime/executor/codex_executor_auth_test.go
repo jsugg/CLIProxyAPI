@@ -1836,3 +1836,122 @@ func TestCodexMockOAuthProxyPreservesBufferedClientHello(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexExecutorRefreshSubscriptionQuota_FutureOuterWithDueSIWCAndDiskReuse(t *testing.T) {
+	t.Run("future outer token with due SIWC refreshes outer partition", func(t *testing.T) {
+		idToken := makeTestCodexRefreshJWT("prolite", "acct-codex-upgrade")
+		failSIWC := false
+		proxyURL, outerCount, siwcCount, teardown := startDualCodexAndSIWCMockOAuthServer(t, idToken, &failSIWC)
+		defer teardown()
+
+		cfg := &config.Config{AuthDir: t.TempDir()}
+		manager := cliproxyauth.NewManager(nil, nil, nil)
+		manager.RegisterExecutor(NewCodexExecutor(cfg))
+
+		now := time.Now().UTC()
+		registered, errReg := manager.Register(context.Background(), &cliproxyauth.Auth{
+			ID:       "codex-dual-quota-401.json",
+			FileName: "codex-dual-quota-401.json",
+			Provider: "codex",
+			Status:   cliproxyauth.StatusActive,
+			ProxyURL: proxyURL,
+			Metadata: map[string]any{
+				"type":          "codex",
+				"account_id":    "acct-codex-upgrade",
+				"plan_type":     "plus",
+				"access_token":  "stale-outer-plus-token",
+				"refresh_token": "outer-rt-future-siwc-due",
+				"last_refresh":  now.Add(-2 * time.Hour).Format(time.RFC3339),
+				"expired":       now.Add(8 * 24 * time.Hour).Format(time.RFC3339),
+				"use_siwc":      false,
+				"siwc": map[string]any{
+					"access_token":  "expired-siwc-access",
+					"refresh_token": "expired-siwc-rt",
+					"client_id":     "oaiapp_test",
+					"device_id":     "dev-test-1",
+					"expired":       now.Add(-time.Hour).Format(time.RFC3339),
+				},
+			},
+		})
+		if errReg != nil {
+			t.Fatalf("Register error = %v", errReg)
+		}
+
+		refreshed, errRefresh := manager.RefreshSubscriptionQuotaAuth(context.Background(), registered)
+		if errRefresh != nil {
+			t.Fatalf("RefreshSubscriptionQuotaAuth error = %v", errRefresh)
+		}
+		if *outerCount != 1 {
+			t.Fatalf("outer refresh calls = %d, want 1 (siwcCount=%d)", *outerCount, *siwcCount)
+		}
+		if got, _ := refreshed.Metadata["access_token"].(string); got != "outer-access-refreshed" {
+			t.Fatalf("refreshed access_token = %q, want outer-access-refreshed", got)
+		}
+		if got, _ := refreshed.Metadata["plan_type"].(string); got != "prolite" {
+			t.Fatalf("refreshed plan_type = %q, want prolite", got)
+		}
+	})
+
+	t.Run("disk-rotated outer token is reused without upstream OAuth call", func(t *testing.T) {
+		idToken := makeTestCodexRefreshJWT("prolite", "acct-codex-disk")
+		failSIWC := false
+		proxyURL, outerCount, siwcCount, teardown := startDualCodexAndSIWCMockOAuthServer(t, idToken, &failSIWC)
+		defer teardown()
+
+		authDir := t.TempDir()
+		diskPath := filepath.Join(authDir, "codex-disk-rotated.json")
+		now := time.Now().UTC()
+		diskPayload, errMarshal := json.Marshal(map[string]any{
+			"type":          "codex",
+			"account_id":    "acct-codex-disk",
+			"plan_type":     "prolite",
+			"access_token":  "disk-rotated-outer-token",
+			"refresh_token": "disk-rotated-outer-rt",
+			"id_token":      idToken,
+			"last_refresh":  now.Format(time.RFC3339),
+			"expired":       now.Add(8 * 24 * time.Hour).Format(time.RFC3339),
+		})
+		if errMarshal != nil {
+			t.Fatalf("marshal disk payload: %v", errMarshal)
+		}
+		if errWrite := os.WriteFile(diskPath, diskPayload, 0o600); errWrite != nil {
+			t.Fatalf("write disk credential: %v", errWrite)
+		}
+
+		cfg := &config.Config{AuthDir: authDir}
+		manager := cliproxyauth.NewManager(nil, nil, nil)
+		manager.RegisterExecutor(NewCodexExecutor(cfg))
+
+		registered, errReg := manager.Register(context.Background(), &cliproxyauth.Auth{
+			ID:         "codex-disk-rotated.json",
+			FileName:   "codex-disk-rotated.json",
+			Provider:   "codex",
+			Status:     cliproxyauth.StatusActive,
+			ProxyURL:   proxyURL,
+			Attributes: map[string]string{"path": diskPath, "source": diskPath},
+			Metadata: map[string]any{
+				"type":          "codex",
+				"account_id":    "acct-codex-disk",
+				"plan_type":     "plus",
+				"access_token":  "stale-memory-outer-token",
+				"refresh_token": "stale-memory-outer-rt",
+				"last_refresh":  now.Add(-2 * time.Hour).Format(time.RFC3339),
+				"expired":       now.Add(8 * 24 * time.Hour).Format(time.RFC3339),
+			},
+		})
+		if errReg != nil {
+			t.Fatalf("Register error = %v", errReg)
+		}
+
+		refreshed, errRefresh := manager.RefreshSubscriptionQuotaAuth(context.Background(), registered)
+		if errRefresh != nil {
+			t.Fatalf("RefreshSubscriptionQuotaAuth error = %v", errRefresh)
+		}
+		if *outerCount != 0 || *siwcCount != 0 {
+			t.Fatalf("expected disk token reuse with 0 OAuth calls, got outer=%d siwc=%d", *outerCount, *siwcCount)
+		}
+		if got, _ := refreshed.Metadata["access_token"].(string); got != "disk-rotated-outer-token" {
+			t.Fatalf("refreshed access_token = %q, want disk-rotated-outer-token", got)
+		}
+	})
+}
