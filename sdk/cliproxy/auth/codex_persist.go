@@ -115,6 +115,9 @@ func PersistCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, e
 					}
 					return nil
 				}
+				defer func() {
+					clonedStorage.ValidateAccountScope = nil
+				}()
 			}
 			auth.Storage = &clonedStorage
 		} else if scoped {
