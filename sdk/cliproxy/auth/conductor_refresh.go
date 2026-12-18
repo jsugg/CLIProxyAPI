@@ -2129,8 +2129,11 @@ func (m *Manager) refreshAuthForRequestWithOptions(ctx context.Context, id, fail
 	}
 	// A successful refresh may have rotated upstream tokens after cancellation.
 	// Commit its result with context values intact; keep epoch checks and save ordering.
-	saved, committed, baseSuperseded, errUpdate := m.updateRefreshedAuthWithStatus(context.WithoutCancel(ctx), base, updated)
+	saved, committed, baseSuperseded, errUpdate := m.updateRefreshedAuthWithStatus(context.WithoutCancel(execCtx), base, updated)
 	if errUpdate != nil {
+		if errors.Is(errUpdate, ErrStaleSubscriptionObservation) {
+			return nil, ErrStaleSubscriptionObservation
+		}
 		// Warn, not debug: a restart after a lost persist fails with invalid_grant.
 		log.WithFields(log.Fields{"auth_id": auth.ID, "credential": auth.ID, "provider": auth.Provider}).Warnf("persist refreshed auth %s (%s) failed: %v", auth.Provider, auth.ID, errUpdate)
 		if credentialVersion != 0 && strings.Contains(errUpdate.Error(), "stale registration epoch") {

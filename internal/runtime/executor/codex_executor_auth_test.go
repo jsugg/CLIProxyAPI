@@ -2363,4 +2363,138 @@ func TestCodexExecutorRefreshSubscriptionQuota_FutureOuterWithDueSIWCAndDiskReus
 			t.Fatalf("codex refresh warning/debug log leaked upstream secret: %s", logBuf.String())
 		}
 	})
+
+	t.Run("external account replacement before manager store save is rejected without overwriting disk or publishing", func(t *testing.T) {
+		idToken := makeTestCodexRefreshJWT("prolite", "acct-before-store-save")
+		failSIWC := false
+		proxyURL, outerCount, _, teardown := startDualCodexAndSIWCMockOAuthServer(t, idToken, &failSIWC)
+		defer teardown()
+
+		authDir := t.TempDir()
+		diskPath := filepath.Join(authDir, "codex-store-race.json")
+		now := time.Now().UTC()
+		origDisk, errMarshal := json.Marshal(map[string]any{
+			"type":          "codex",
+			"account_id":    "acct-before-store-save",
+			"plan_type":     "plus",
+			"access_token":  "stale-outer-before-save",
+			"refresh_token": "stale-rt-before-save",
+			"last_refresh":  now.Add(-2 * time.Hour).Format(time.RFC3339),
+			"expired":       now.Add(8 * 24 * time.Hour).Format(time.RFC3339),
+			"siwc": map[string]any{
+				"access_token":  "siwc-shared",
+				"refresh_token": "siwc-rt-shared",
+				"client_id":     "oaiapp_test",
+				"device_id":     "dev-store-1",
+				"expired":       now.Add(2 * time.Hour).Format(time.RFC3339),
+			},
+		})
+		if errMarshal != nil {
+			t.Fatalf("marshal orig disk: %v", errMarshal)
+		}
+		if errWrite := os.WriteFile(diskPath, origDisk, 0o600); errWrite != nil {
+			t.Fatalf("write orig disk: %v", errWrite)
+		}
+
+		replacementDisk, errMarshalRep := json.Marshal(map[string]any{
+			"type":          "codex",
+			"account_id":    "acct-external-replacement",
+			"plan_type":     "pro",
+			"access_token":  "external-login-access",
+			"refresh_token": "external-login-rt",
+			"last_refresh":  now.Format(time.RFC3339),
+			"expired":       now.Add(9 * 24 * time.Hour).Format(time.RFC3339),
+			"siwc": map[string]any{
+				"access_token":  "siwc-shared",
+				"refresh_token": "siwc-rt-shared",
+				"client_id":     "oaiapp_test",
+				"device_id":     "dev-store-1",
+				"expired":       now.Add(2 * time.Hour).Format(time.RFC3339),
+			},
+		})
+		if errMarshalRep != nil {
+			t.Fatalf("marshal replacement disk: %v", errMarshalRep)
+		}
+
+		store := fileauth.NewFileTokenStore()
+		store.SetBaseDir(authDir)
+		cfg := &config.Config{AuthDir: authDir}
+		realExec := NewCodexExecutor(cfg)
+		interceptExec := &afterRefreshHookExecutor{
+			ProviderExecutor: realExec,
+			afterRefresh: func() error {
+				// Simulate an external login replacing the file after executor.Refresh releases
+				// its file lock and before the manager runs store.Save(ctx, updated).
+				return os.WriteFile(diskPath, replacementDisk, 0o600)
+			},
+		}
+
+		manager := cliproxyauth.NewManager(store, nil, nil)
+		manager.RegisterExecutor(interceptExec)
+
+		registered, errReg := manager.Register(context.Background(), &cliproxyauth.Auth{
+			ID:         "codex-store-race.json",
+			FileName:   "codex-store-race.json",
+			Provider:   "codex",
+			Status:     cliproxyauth.StatusActive,
+			ProxyURL:   proxyURL,
+			Attributes: map[string]string{"path": diskPath, "source": diskPath},
+			Metadata: map[string]any{
+				"type":          "codex",
+				"account_id":    "acct-before-store-save",
+				"plan_type":     "plus",
+				"access_token":  "stale-outer-before-save",
+				"refresh_token": "stale-rt-before-save",
+				"last_refresh":  now.Add(-2 * time.Hour).Format(time.RFC3339),
+				"expired":       now.Add(8 * 24 * time.Hour).Format(time.RFC3339),
+				"siwc": map[string]any{
+					"access_token":  "siwc-shared",
+					"refresh_token": "siwc-rt-shared",
+					"client_id":     "oaiapp_test",
+					"device_id":     "dev-store-1",
+					"expired":       now.Add(2 * time.Hour).Format(time.RFC3339),
+				},
+			},
+		})
+		if errReg != nil {
+			t.Fatalf("Register error = %v", errReg)
+		}
+
+		_, errRefresh := manager.RefreshSubscriptionQuotaAuth(context.Background(), registered)
+		if !errors.Is(errRefresh, cliproxyauth.ErrStaleSubscriptionObservation) {
+			t.Fatalf("errRefresh = %v, want ErrStaleSubscriptionObservation", errRefresh)
+		}
+		if *outerCount != 1 {
+			t.Fatalf("outerCount = %d, want 1", *outerCount)
+		}
+		diskAfter, errRead := os.ReadFile(diskPath)
+		if errRead != nil {
+			t.Fatalf("read disk after store save rejection: %v", errRead)
+		}
+		if string(diskAfter) != string(replacementDisk) {
+			t.Fatalf("replacement disk file was overwritten by manager store save:\ngot:  %s\nwant: %s", string(diskAfter), string(replacementDisk))
+		}
+		stored, _ := manager.GetByID(registered.ID)
+		if got, _ := stored.Metadata["access_token"].(string); got != "stale-outer-before-save" {
+			t.Fatalf("manager published old refresh despite store scope rejection: access_token=%q", got)
+		}
+	})
+}
+
+type afterRefreshHookExecutor struct {
+	cliproxyauth.ProviderExecutor
+	afterRefresh func() error
+}
+
+func (e *afterRefreshHookExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {
+	updated, err := e.ProviderExecutor.Refresh(ctx, auth)
+	if err != nil {
+		return updated, err
+	}
+	if e.afterRefresh != nil {
+		if errHook := e.afterRefresh(); errHook != nil {
+			return nil, errHook
+		}
+	}
+	return updated, nil
 }

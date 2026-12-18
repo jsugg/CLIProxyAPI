@@ -60,8 +60,15 @@ func PersistCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, e
 			if errUnmarshal := json.Unmarshal(existing, &diskMap); errUnmarshal != nil || diskMap == nil {
 				return fmt.Errorf("auth filestore: invalid refresh source JSON")
 			}
+			expectedAcct, scoped := ExpectedCodexAccountIDFromContext(ctx)
+			if scoped && CodexEffectiveAccountID(&Auth{Provider: "codex", Metadata: diskMap}) != expectedAcct {
+				return ErrStaleSubscriptionObservation
+			}
 			merged := auth.CodexRefreshPatch.Apply(diskMap)
 			NormalizeCredentialMetadata(merged)
+			if scoped && CodexEffectiveAccountID(&Auth{Provider: "codex", Metadata: merged}) != expectedAcct {
+				return ErrStaleSubscriptionObservation
+			}
 			if errWrite := codex.WriteJSONFileAtomic(path, merged); errWrite != nil {
 				return errWrite
 			}
@@ -106,21 +113,30 @@ func PersistCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, e
 	case auth.Metadata != nil:
 		auth.Metadata["disabled"] = auth.Disabled
 		errLock := codex.WithFileLock(path, func() error {
+			expectedAcct, scoped := ExpectedCodexAccountIDFromContext(ctx)
 			existing, errRead := os.ReadFile(path)
 			if errRead == nil && len(existing) > 0 {
 				var diskMap map[string]any
 				if errUnmarshal := json.Unmarshal(existing, &diskMap); errUnmarshal == nil && len(diskMap) > 0 {
+					if scoped && CodexEffectiveAccountID(&Auth{Provider: "codex", Metadata: diskMap}) != expectedAcct {
+						return ErrStaleSubscriptionObservation
+					}
 					if !HasAuthCreationIntent(ctx) {
 						auth.Metadata = codex.MergeCodexCredentialsFromDisk(diskMap, auth.Metadata)
 					}
 					auth.Metadata["disabled"] = auth.Disabled
 					NormalizeCredentialMetadata(auth.Metadata)
+					if scoped && CodexEffectiveAccountID(&Auth{Provider: "codex", Metadata: auth.Metadata}) != expectedAcct {
+						return ErrStaleSubscriptionObservation
+					}
 					if raw, errMarshal := json.Marshal(auth.Metadata); errMarshal == nil && string(existing) == string(raw) {
 						return nil
 					}
 				}
 			} else if errRead != nil && !os.IsNotExist(errRead) {
 				return fmt.Errorf("auth filestore: read existing failed: %w", errRead)
+			} else if scoped && CodexEffectiveAccountID(auth) != expectedAcct {
+				return ErrStaleSubscriptionObservation
 			}
 			return codex.WriteJSONFileAtomic(path, auth.Metadata)
 		})
