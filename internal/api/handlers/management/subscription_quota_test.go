@@ -1035,3 +1035,65 @@ func TestRefreshAuthFilesV8RedactsProviderErrorSecrets(t *testing.T) {
 		t.Fatalf("v8 bulk refresh error response = %d %s", recAll.Code, recAll.Body.String())
 	}
 }
+
+func TestSubscriptionQuota401SIWCOnlyRotationReturns502Not409(t *testing.T) {
+	for _, endpoint := range []string{"observe", "cooldown_refresh"} {
+		t.Run(endpoint, func(t *testing.T) {
+			m := coreauth.NewManager(nil, nil, nil)
+			exec := &customRefreshExecutor{
+				provider: "codex",
+				fn: func(_ context.Context, auth *coreauth.Auth) (*coreauth.Auth, error) {
+					updated := auth.Clone()
+					// Rotate only SIWC access_token (bumping CredentialVersion) while outer access_token stays unchanged.
+					updated.Metadata["siwc"] = map[string]any{
+						"access_token":  "siwc-rotated",
+						"refresh_token": "siwc-rt-rotated",
+					}
+					return updated, nil
+				},
+			}
+			m.RegisterExecutor(exec)
+
+			a, err := m.Register(context.Background(), &coreauth.Auth{
+				ID:       t.Name(),
+				Provider: "codex",
+				Status:   coreauth.StatusActive,
+				Metadata: map[string]any{
+					"access_token":  "unchanged-outer-token",
+					"refresh_token": "outer-rt",
+					"account_id":    "acct-1",
+					"siwc": map[string]any{
+						"access_token":  "siwc-old",
+						"refresh_token": "siwc-rt-old",
+					},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := NewHandlerWithoutConfigFilePath(&config.Config{}, m)
+			rt := subscriptionTransport(func(*http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"token_expired"}}`)),
+				}, nil
+			})
+
+			var rec *httptest.ResponseRecorder
+			if endpoint == "observe" {
+				rec = requestObservation(t, h, a.EnsureIndex(), rt)
+			} else {
+				rec = httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v8/management/routing/cooldown/refresh", strings.NewReader(`{"auth_index":"`+a.EnsureIndex()+`"}`))
+				c.Request.Header.Set("Content-Type", "application/json")
+				c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), "cliproxy.roundtripper", http.RoundTripper(rt)))
+				h.RefreshSubscriptionQuota(c)
+			}
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("expected 502 after SIWC-only rotation on 401, got %d %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}

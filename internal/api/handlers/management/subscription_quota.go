@@ -111,9 +111,16 @@ func (h *Handler) fetchSubscriptionQuotaWithRefresh(ctx context.Context, a *core
 		if errors.Is(errRefresh, coreauth.ErrStaleSubscriptionObservation) {
 			return a, nil, errRefresh
 		}
-		if errRefresh == nil && coreauth.SubscriptionQuotaTokenRotated(a, refreshed) {
-			bodyRetry, errRetry := fetch(ctx, h.cfg, refreshed)
-			return refreshed, bodyRetry, errRetry
+		if errRefresh == nil && refreshed != nil {
+			if coreauth.SubscriptionQuotaTokenRotated(a, refreshed) {
+				bodyRetry, errRetry := fetch(ctx, h.cfg, refreshed)
+				return refreshed, bodyRetry, errRetry
+			}
+			// A partial refresh (e.g. SIWC-only rotation) can commit a new
+			// CredentialVersion without rotating the outer access token. Carry
+			// the committed snapshot forward so downstream freshness checks do
+			// not report a false 409 credential_changed.
+			return refreshed, nil, errFetch
 		}
 	}
 	return a, body, errFetch

@@ -742,7 +742,7 @@ func applyPreservedRenewalState(existing, updated *Auth, mode updateAuthMode, no
 			return
 		}
 		updated.RequiresSignIn = false
-		if outerErr != nil && outerStillMatchesFailed {
+		if outerErr != nil && (failedOuterRT == "" || currentOuterRT == failedOuterRT) {
 			updated.RefreshError = sanitizeRenewalError(updated, outerErr)
 		} else {
 			updated.RefreshError = nil
@@ -2115,7 +2115,8 @@ func (m *Manager) refreshAuthForRequestWithOptions(ctx context.Context, id, fail
 		}
 	}
 	updated.UpdatedAt = now
-	if updated.CodexRefreshPatch != nil && updated.CodexRefreshPatch.OuterError() != nil && updated.RefreshError != nil {
+	if updated.CodexRefreshPatch != nil && updated.CodexRefreshPatch.OuterError() != nil && updated.RefreshError != nil &&
+		!updated.RequiresSignIn && !isTerminalRefreshError(updated, updated.CodexRefreshPatch.OuterError()) {
 		backoff := now.Add(refreshFailureBackoff)
 		if updated.NextRefreshAfter.IsZero() || updated.NextRefreshAfter.Before(backoff) {
 			updated.NextRefreshAfter = backoff
