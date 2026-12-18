@@ -13,6 +13,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	codexauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -318,6 +319,11 @@ func (e *CodexExecutor) refreshLocked(ctx context.Context, auth *cliproxyauth.Au
 
 	if !needOuter && !needSIWC {
 		if diskRotatedOuter || diskRotatedSIWC {
+			if expectedAcct, scoped := cliproxyauth.ExpectedCodexAccountIDFromContext(ctx); scoped {
+				if actualAcct := cliproxyauth.CodexEffectiveAccountID(auth); actualAcct != expectedAcct {
+					return nil, cliproxyauth.ErrStaleSubscriptionObservation
+				}
+			}
 			patch := codexauth.NewCredentialRefreshPatchWithDiskBaseline(beforeRefresh.Metadata, diskBaseline, auth.Metadata, diskRotatedOuter, diskRotatedSIWC)
 			patch.SetUpstreamRefreshed(false)
 			auth.CodexRefreshPatch = patch
@@ -486,10 +492,15 @@ func (e *CodexExecutor) refreshLocked(ctx context.Context, auth *cliproxyauth.Au
 		return nil, fmt.Errorf("codex executor: refresh failed")
 	}
 	if outerErr != nil {
-		log.Warnf("codex executor: SIWC token refreshed but outer token refresh failed for %s: %v", auth.ID, outerErr)
+		log.Warnf("codex executor: SIWC token refreshed but outer token refresh failed for %s: %s", auth.ID, logging.SafeErrorDiagnostic(outerErr))
 	}
 	if siwcErr != nil {
-		log.Warnf("codex executor: outer token refreshed but SIWC token refresh failed for %s: %v", auth.ID, siwcErr)
+		log.Warnf("codex executor: outer token refreshed but SIWC token refresh failed for %s: %s", auth.ID, logging.SafeErrorDiagnostic(siwcErr))
+	}
+	if expectedAcct, scoped := cliproxyauth.ExpectedCodexAccountIDFromContext(ctx); scoped {
+		if actualAcct := cliproxyauth.CodexEffectiveAccountID(auth); actualAcct != expectedAcct {
+			return nil, cliproxyauth.ErrStaleSubscriptionObservation
+		}
 	}
 
 	patch := codexauth.NewCredentialRefreshPatchWithDiskBaseline(beforeRefresh.Metadata, diskBaseline, auth.Metadata, outerRefreshed || diskRotatedOuter, siwcRefreshed || diskRotatedSIWC)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +27,7 @@ import (
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+	log "github.com/sirupsen/logrus"
 )
 
 func makeTestCodexRefreshJWT(planType, accountID string) string {
@@ -1952,6 +1955,214 @@ func TestCodexExecutorRefreshSubscriptionQuota_FutureOuterWithDueSIWCAndDiskReus
 		}
 		if got, _ := refreshed.Metadata["access_token"].(string); got != "disk-rotated-outer-token" {
 			t.Fatalf("refreshed access_token = %q, want disk-rotated-outer-token", got)
+		}
+	})
+
+	t.Run("wrong-account OAuth response preserves disk file and stored auth", func(t *testing.T) {
+		wrongAccountJWT := makeTestCodexRefreshJWT("prolite", "acct-different-owner")
+		failSIWC := false
+		proxyURL, outerCount, _, teardown := startDualCodexAndSIWCMockOAuthServer(t, wrongAccountJWT, &failSIWC)
+		defer teardown()
+
+		authDir := t.TempDir()
+		diskPath := filepath.Join(authDir, "codex-wrong-acct.json")
+		now := time.Now().UTC()
+		origDisk, errMarshal := json.Marshal(map[string]any{
+			"type":          "codex",
+			"account_id":    "acct-expected-owner",
+			"plan_type":     "plus",
+			"access_token":  "orig-access-token",
+			"refresh_token": "orig-refresh-token",
+			"last_refresh":  now.Add(-2 * time.Hour).Format(time.RFC3339),
+			"expired":       now.Add(8 * 24 * time.Hour).Format(time.RFC3339),
+		})
+		if errMarshal != nil {
+			t.Fatalf("marshal disk payload: %v", errMarshal)
+		}
+		if errWrite := os.WriteFile(diskPath, origDisk, 0o600); errWrite != nil {
+			t.Fatalf("write disk credential: %v", errWrite)
+		}
+
+		cfg := &config.Config{AuthDir: authDir}
+		manager := cliproxyauth.NewManager(nil, nil, nil)
+		manager.RegisterExecutor(NewCodexExecutor(cfg))
+
+		registered, errReg := manager.Register(context.Background(), &cliproxyauth.Auth{
+			ID:         "codex-wrong-acct.json",
+			FileName:   "codex-wrong-acct.json",
+			Provider:   "codex",
+			Status:     cliproxyauth.StatusActive,
+			ProxyURL:   proxyURL,
+			Attributes: map[string]string{"path": diskPath, "source": diskPath},
+			Metadata: map[string]any{
+				"type":          "codex",
+				"account_id":    "acct-expected-owner",
+				"plan_type":     "plus",
+				"access_token":  "orig-access-token",
+				"refresh_token": "orig-refresh-token",
+				"last_refresh":  now.Add(-2 * time.Hour).Format(time.RFC3339),
+				"expired":       now.Add(8 * 24 * time.Hour).Format(time.RFC3339),
+			},
+		})
+		if errReg != nil {
+			t.Fatalf("Register error = %v", errReg)
+		}
+
+		_, errRefresh := manager.RefreshSubscriptionQuotaAuth(context.Background(), registered)
+		if !errors.Is(errRefresh, cliproxyauth.ErrStaleSubscriptionObservation) {
+			t.Fatalf("errRefresh = %v, want ErrStaleSubscriptionObservation", errRefresh)
+		}
+		if *outerCount != 1 {
+			t.Fatalf("outerCount = %d, want 1", *outerCount)
+		}
+		diskAfter, errRead := os.ReadFile(diskPath)
+		if errRead != nil {
+			t.Fatalf("read disk after rejected refresh: %v", errRead)
+		}
+		if string(diskAfter) != string(origDisk) {
+			t.Fatalf("disk file was modified on wrong-account refresh:\ngot:  %s\nwant: %s", string(diskAfter), string(origDisk))
+		}
+		stored, _ := manager.GetByID(registered.ID)
+		if got, _ := stored.Metadata["access_token"].(string); got != "orig-access-token" {
+			t.Fatalf("stored access_token = %q, want orig-access-token", got)
+		}
+		if got := cliproxyauth.CodexEffectiveAccountID(stored); got != "acct-expected-owner" {
+			t.Fatalf("stored account_id = %q, want acct-expected-owner", got)
+		}
+	})
+
+	t.Run("partial SIWC success with transient outer failure preserves outer backoff and sanitizes logs", func(t *testing.T) {
+		const syntheticSecret = "tok-synthetic-outer-secret-555"
+		var outerCalls, siwcCalls atomic.Int32
+
+		mockAuthServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/oauth/token":
+				outerCalls.Add(1)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":"temporarily_unavailable","secret":"` + syntheticSecret + `"}`))
+			case "/api/accounts/oauth/token":
+				siwcCalls.Add(1)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"access_token":  "siwc-access-refreshed",
+					"refresh_token": "siwc-refresh-refreshed",
+					"token_type":    "Bearer",
+					"expires_in":    3600,
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer mockAuthServer.Close()
+
+		mockProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodConnect {
+				http.Error(w, "CONNECT only", http.StatusBadRequest)
+				return
+			}
+			hijacker, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "no hijack", http.StatusInternalServerError)
+				return
+			}
+			clientConn, clientBuf, errHijack := hijacker.Hijack()
+			if errHijack != nil {
+				return
+			}
+			destConn, errDial := net.Dial("tcp", mockAuthServer.Listener.Addr().String())
+			if errDial != nil {
+				_ = clientConn.Close()
+				return
+			}
+			_, _ = clientConn.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
+			var reader io.Reader = clientConn
+			if clientBuf != nil && clientBuf.Reader != nil {
+				reader = clientBuf.Reader
+			}
+			go func() {
+				defer func() { _ = destConn.Close(); _ = clientConn.Close() }()
+				_, _ = io.Copy(destConn, reader)
+			}()
+			go func() {
+				defer func() { _ = destConn.Close(); _ = clientConn.Close() }()
+				_, _ = io.Copy(clientConn, destConn)
+			}()
+		}))
+		defer mockProxy.Close()
+
+		origTransport := http.DefaultTransport
+		http.DefaultTransport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+		defer func() { http.DefaultTransport = origTransport }()
+
+		var logBuf bytes.Buffer
+		origOut := log.StandardLogger().Out
+		origLevel := log.StandardLogger().GetLevel()
+		log.SetOutput(&logBuf)
+		log.SetLevel(log.DebugLevel)
+		defer func() {
+			log.SetOutput(origOut)
+			log.SetLevel(origLevel)
+		}()
+
+		cfg := &config.Config{AuthDir: t.TempDir()}
+		manager := cliproxyauth.NewManager(nil, nil, nil)
+		manager.RegisterExecutor(NewCodexExecutor(cfg))
+
+		now := time.Now().UTC()
+		registered, errReg := manager.Register(context.Background(), &cliproxyauth.Auth{
+			ID:       "codex-partial-outer-backoff.json",
+			FileName: "codex-partial-outer-backoff.json",
+			Provider: "codex",
+			Status:   cliproxyauth.StatusActive,
+			ProxyURL: mockProxy.URL,
+			Metadata: map[string]any{
+				"type":          "codex",
+				"account_id":    "acct-partial",
+				"plan_type":     "plus",
+				"access_token":  "stale-outer-token",
+				"refresh_token": "outer-rt-transient",
+				"last_refresh":  now.Add(-2 * time.Hour).Format(time.RFC3339),
+				"expired":       now.Add(8 * 24 * time.Hour).Format(time.RFC3339),
+				"use_siwc":      false,
+				"siwc": map[string]any{
+					"access_token":  "expired-siwc",
+					"refresh_token": "expired-siwc-rt",
+					"client_id":     "oaiapp_test",
+					"device_id":     "dev-partial-1",
+					"expired":       now.Add(-time.Hour).Format(time.RFC3339),
+				},
+			},
+		})
+		if errReg != nil {
+			t.Fatalf("Register error = %v", errReg)
+		}
+
+		// First quota 401 refresh: SIWC succeeds, outer fails transiently with 503.
+		refreshed, errFirst := manager.RefreshSubscriptionQuotaAuth(context.Background(), registered)
+		if errFirst != nil {
+			t.Fatalf("first RefreshSubscriptionQuotaAuth returned unexpected error: %v", errFirst)
+		}
+		if refreshed.RefreshError == nil || !refreshed.NextRefreshAfter.After(time.Now()) {
+			t.Fatalf("expected preserved outer RefreshError and future NextRefreshAfter, got err=%v next=%v", refreshed.RefreshError, refreshed.NextRefreshAfter)
+		}
+		if strings.Contains(logBuf.String(), syntheticSecret) {
+			t.Fatalf("partial refresh warning/debug log leaked upstream secret: %s", logBuf.String())
+		}
+
+		firstOuterCalls := outerCalls.Load()
+		if firstOuterCalls == 0 || siwcCalls.Load() != 1 {
+			t.Fatalf("unexpected first refresh calls: outer=%d siwc=%d", firstOuterCalls, siwcCalls.Load())
+		}
+
+		// Second immediate quota 401 refresh on the updated snapshot must honor the preserved outer backoff.
+		latest, _ := manager.GetByID(registered.ID)
+		_, errSecond := manager.RefreshSubscriptionQuotaAuth(context.Background(), latest)
+		if errSecond == nil {
+			t.Fatal("expected second immediate quota refresh to honor outer failure backoff")
+		}
+		if outerCalls.Load() != firstOuterCalls {
+			t.Fatalf("second quota refresh bypassed outer failure backoff: outerCalls=%d want %d", outerCalls.Load(), firstOuterCalls)
 		}
 	})
 }

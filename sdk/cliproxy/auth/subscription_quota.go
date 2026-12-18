@@ -408,6 +408,26 @@ func subscriptionCooldownSnapshotCurrent(a, base *Auth) bool {
 	return true
 }
 
+type expectedCodexAccountIDContextKey struct{}
+
+// WithExpectedCodexAccountID binds a refresh context to a specific Codex account
+// scope so executors reject and avoid persisting tokens for a different account.
+func WithExpectedCodexAccountID(ctx context.Context, accountID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, expectedCodexAccountIDContextKey{}, strings.TrimSpace(accountID))
+}
+
+// ExpectedCodexAccountIDFromContext returns the bound Codex account scope, if any.
+func ExpectedCodexAccountIDFromContext(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	accountID, ok := ctx.Value(expectedCodexAccountIDContextKey{}).(string)
+	return accountID, ok
+}
+
 // CodexEffectiveAccountID resolves the ChatGPT account identifier using the same
 // precedence as subscription usage reads: account_id, chatgpt_account_id, then
 // the chatgpt_account_id claim in id_token.

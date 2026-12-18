@@ -15,6 +15,7 @@ import (
 	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
@@ -741,7 +742,11 @@ func applyPreservedRenewalState(existing, updated *Auth, mode updateAuthMode, no
 			return
 		}
 		updated.RequiresSignIn = false
-		updated.RefreshError = nil
+		if outerErr != nil && outerStillMatchesFailed {
+			updated.RefreshError = sanitizeRenewalError(updated, outerErr)
+		} else {
+			updated.RefreshError = nil
+		}
 		updated.RejectedRefreshToken = ""
 		updated.RejectedSIWCRefreshToken = ""
 		updated.RenewalWarnedRefreshToken = ""
@@ -1774,7 +1779,14 @@ func (m *Manager) refreshAuthForRequestWithOptions(ctx context.Context, id, fail
 	}
 
 	base := auth.Clone()
-	updated, err := exec.Refresh(ctx, base.Clone())
+	execCtx := ctx
+	if opts.subscriptionQuotaBase != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
+		execCtx = WithExpectedCodexAccountID(execCtx, CodexEffectiveAccountID(opts.subscriptionQuotaBase))
+	}
+	updated, err := exec.Refresh(execCtx, base.Clone())
+	if errors.Is(err, ErrStaleSubscriptionObservation) {
+		return nil, ErrStaleSubscriptionObservation
+	}
 	if credentialVersion != 0 && err != nil && ctx != nil && ctx.Err() != nil && !codex.IsRefreshOutcomeUnknown(err) {
 		return nil, ctx.Err()
 	}
@@ -1836,7 +1848,11 @@ func (m *Manager) refreshAuthForRequestWithOptions(ctx context.Context, id, fail
 			}
 		}
 	}
-	log.Debugf("refreshed %s, %s, %v", auth.Provider, auth.ID, err)
+	if err != nil {
+		log.Debugf("refreshed %s, %s, %s", auth.Provider, auth.ID, logging.SafeErrorDiagnostic(err))
+	} else {
+		log.Debugf("refreshed %s, %s, ok", auth.Provider, auth.ID)
+	}
 	if err != nil {
 		unauthorized := isUnauthorizedError(err)
 		invalidGrant := isInvalidGrantError(err)
@@ -2099,8 +2115,16 @@ func (m *Manager) refreshAuthForRequestWithOptions(ctx context.Context, id, fail
 		}
 	}
 	updated.UpdatedAt = now
-	if m.shouldRefresh(updated, now) {
+	if updated.CodexRefreshPatch != nil && updated.CodexRefreshPatch.OuterError() != nil && updated.RefreshError != nil {
+		backoff := now.Add(refreshFailureBackoff)
+		if updated.NextRefreshAfter.IsZero() || updated.NextRefreshAfter.Before(backoff) {
+			updated.NextRefreshAfter = backoff
+		}
+	} else if m.shouldRefresh(updated, now) {
 		updated.NextRefreshAfter = now.Add(refreshIneffectiveBackoff)
+	}
+	if opts.subscriptionQuotaBase != nil && !sameCodexAccountScope(updated, opts.subscriptionQuotaBase) {
+		return nil, ErrStaleSubscriptionObservation
 	}
 	// A successful refresh may have rotated upstream tokens after cancellation.
 	// Commit its result with context values intact; keep epoch checks and save ordering.

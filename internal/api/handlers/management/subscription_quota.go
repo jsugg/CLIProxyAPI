@@ -150,7 +150,8 @@ func (h *Handler) RefreshSubscriptionQuota(c *gin.Context) {
 	}
 	a, body, errFetch := h.fetchSubscriptionQuotaWithRefresh(c.Request.Context(), a, false)
 	if errFetch != nil {
-		if errors.Is(errFetch, coreauth.ErrStaleSubscriptionObservation) {
+		current, exists := h.authManager.GetByID(a.ID)
+		if errors.Is(errFetch, coreauth.ErrStaleSubscriptionObservation) || !exists || !coreauth.SubscriptionObservationMatchesCredential(current, a) || current.Disabled || current.Status == coreauth.StatusDisabled {
 			c.JSON(http.StatusConflict, gin.H{"error": "credential_changed"})
 			return
 		}

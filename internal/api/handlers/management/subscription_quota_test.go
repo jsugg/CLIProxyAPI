@@ -828,8 +828,16 @@ func TestSubscriptionQuota401CodexAccountAliasBackfillVsAccountChange(t *testing
 			if tc.wantRecovered && (stored.Quota.Exceeded || stored.Unavailable) {
 				t.Fatalf("expected cooldown cleared after alias backfill: unavailable=%v quota=%+v", stored.Unavailable, stored.Quota)
 			}
-			if !tc.wantRecovered && !stored.Quota.Exceeded {
-				t.Fatalf("expected cooldown preserved on account change")
+			if !tc.wantRecovered {
+				if !stored.Quota.Exceeded {
+					t.Fatalf("expected cooldown preserved on account change")
+				}
+				if tok, _ := stored.Metadata["access_token"].(string); tok != "stale-plus" {
+					t.Fatalf("stored access_token overwritten on wrong-account refresh: %q", tok)
+				}
+				if acct := coreauth.CodexEffectiveAccountID(stored); acct != "acct-old" {
+					t.Fatalf("stored account_id overwritten on wrong-account refresh: %q", acct)
+				}
 			}
 		})
 	}
@@ -869,15 +877,22 @@ func TestSubscriptionQuota401HonorsTransientRefreshBackoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := NewHandlerWithoutConfigFilePath(&config.Config{}, m)
+	var usageCalls atomic.Int32
+	secondSaw401 := make(chan struct{})
 	rt := subscriptionTransport(func(*http.Request) (*http.Response, error) {
+		if usageCalls.Add(1) == 2 {
+			close(secondSaw401)
+		}
 		return &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`))}, nil
 	})
 
-	// Launch two concurrent quota 401 requests: first runs refresh, second serializes behind it and must honor backoff.
+	// Launch two concurrent quota 401 requests: first holds the refresh lock inside exec.Refresh,
+	// second hits 401 and blocks on the refresh lock until release, then must honor backoff.
 	var wg sync.WaitGroup
 	wg.Add(2)
 	rec1 := httptest.NewRecorder()
 	rec2 := httptest.NewRecorder()
+	secondDone := make(chan struct{})
 	go func() {
 		defer wg.Done()
 		c, _ := gin.CreateTestContext(rec1)
@@ -889,14 +904,19 @@ func TestSubscriptionQuota401HonorsTransientRefreshBackoff(t *testing.T) {
 	<-started
 	go func() {
 		defer wg.Done()
+		defer close(secondDone)
 		c, _ := gin.CreateTestContext(rec2)
 		c.Request = httptest.NewRequest(http.MethodPost, "/v8/management/credentials/quota", strings.NewReader(`{"auth_index":"`+a.EnsureIndex()+`"}`))
 		c.Request.Header.Set("Content-Type", "application/json")
 		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), "cliproxy.roundtripper", http.RoundTripper(rt)))
 		h.ObserveSubscriptionQuota(c)
 	}()
-	// Give the second request time to reach the refresh lock before releasing the first refresh.
-	time.Sleep(30 * time.Millisecond)
+	<-secondSaw401
+	select {
+	case <-secondDone:
+		t.Fatal("second caller completed before first caller released the refresh lock")
+	default:
+	}
 	close(release)
 	wg.Wait()
 
@@ -911,59 +931,63 @@ func TestSubscriptionQuota401HonorsTransientRefreshBackoff(t *testing.T) {
 }
 
 func TestRefreshSubscriptionQuotaReturns409OnCredentialChangeDuringRetryGET(t *testing.T) {
-	m := coreauth.NewManager(nil, nil, nil)
-	exec := &codexUpgradeRefreshExecutor{}
-	m.RegisterExecutor(exec)
+	for _, retryStatus := range []int{http.StatusOK, http.StatusServiceUnavailable} {
+		t.Run(fmt.Sprintf("retry_%d", retryStatus), func(t *testing.T) {
+			m := coreauth.NewManager(nil, nil, nil)
+			exec := &codexUpgradeRefreshExecutor{}
+			m.RegisterExecutor(exec)
 
-	a, err := m.Register(context.Background(), &coreauth.Auth{
-		ID:       t.Name(),
-		Provider: "codex",
-		Status:   coreauth.StatusActive,
-		Metadata: map[string]any{
-			"access_token":  "secret-stale-plus",
-			"refresh_token": "secret-rt",
-			"account_id":    "acct-1",
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	retry := 4 * time.Hour
-	m.MarkResult(context.Background(), coreauth.Result{
-		AuthID:          a.ID,
-		Provider:        "codex",
-		Model:           "gpt-6.2-sol",
-		CredentialScope: true,
-		RetryAfter:      &retry,
-		Error:           &coreauth.Error{HTTPStatus: 429},
-	})
+			a, err := m.Register(context.Background(), &coreauth.Auth{
+				ID:       t.Name(),
+				Provider: "codex",
+				Status:   coreauth.StatusActive,
+				Metadata: map[string]any{
+					"access_token":  "secret-stale-plus",
+					"refresh_token": "secret-rt",
+					"account_id":    "acct-1",
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			retry := 4 * time.Hour
+			m.MarkResult(context.Background(), coreauth.Result{
+				AuthID:          a.ID,
+				Provider:        "codex",
+				Model:           "gpt-6.2-sol",
+				CredentialScope: true,
+				RetryAfter:      &retry,
+				Error:           &coreauth.Error{HTTPStatus: 429},
+			})
 
-	resetAt := time.Now().Add(7 * 24 * time.Hour).Unix()
-	rt := subscriptionTransport(func(r *http.Request) (*http.Response, error) {
-		if r.Header.Get("Authorization") == "Bearer secret-stale-plus" {
-			return &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`))}, nil
-		}
-		// Replace credential while the retry GET is in flight.
-		cur, _ := m.GetByID(a.ID)
-		replaced := cur.Clone()
-		replaced.Metadata["access_token"] = "concurrent-replacement-token"
-		if _, errUpd := m.Update(context.Background(), replaced); errUpd != nil {
-			t.Fatal(errUpd)
-		}
-		body := fmt.Sprintf(`{"plan_type":"prolite","rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":604800,"reset_after_seconds":604800,"reset_at":%d}}}`, resetAt)
-		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
-	})
+			resetAt := time.Now().Add(7 * 24 * time.Hour).Unix()
+			rt := subscriptionTransport(func(r *http.Request) (*http.Response, error) {
+				if r.Header.Get("Authorization") == "Bearer secret-stale-plus" {
+					return &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+				}
+				// Replace credential while the retry GET is in flight.
+				cur, _ := m.GetByID(a.ID)
+				replaced := cur.Clone()
+				replaced.Metadata["access_token"] = "concurrent-replacement-token"
+				if _, errUpd := m.Update(context.Background(), replaced); errUpd != nil {
+					t.Fatal(errUpd)
+				}
+				body := fmt.Sprintf(`{"plan_type":"prolite","rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":604800,"reset_after_seconds":604800,"reset_at":%d}}}`, resetAt)
+				return &http.Response{StatusCode: retryStatus, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
 
-	h := NewHandlerWithoutConfigFilePath(&config.Config{}, m)
-	rec := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(rec)
-	c.Request = httptest.NewRequest(http.MethodPost, "/v8/management/routing/cooldown/refresh", strings.NewReader(`{"auth_index":"`+a.EnsureIndex()+`"}`))
-	c.Request.Header.Set("Content-Type", "application/json")
-	c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), "cliproxy.roundtripper", http.RoundTripper(rt)))
-	h.RefreshSubscriptionQuota(c)
+			h := NewHandlerWithoutConfigFilePath(&config.Config{}, m)
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v8/management/routing/cooldown/refresh", strings.NewReader(`{"auth_index":"`+a.EnsureIndex()+`"}`))
+			c.Request.Header.Set("Content-Type", "application/json")
+			c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), "cliproxy.roundtripper", http.RoundTripper(rt)))
+			h.RefreshSubscriptionQuota(c)
 
-	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"credential_changed"`) {
-		t.Fatalf("expected 409 credential_changed when auth changed during retry GET, got %d %s", rec.Code, rec.Body.String())
+			if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"credential_changed"`) {
+				t.Fatalf("expected 409 credential_changed when auth changed during retry GET (%d), got %d %s", retryStatus, rec.Code, rec.Body.String())
+			}
+		})
 	}
 }
 
