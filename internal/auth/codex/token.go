@@ -268,6 +268,10 @@ type CodexTokenStorage struct {
 	// Metadata holds arbitrary key-value pairs injected via hooks.
 	// It is not exported to JSON directly to allow flattening during serialization.
 	Metadata map[string]any `json:"-"`
+
+	// ValidateAccountScope, when set, runs under the per-file lock before any write
+	// and rejects missing/invalid or cross-account on-disk records.
+	ValidateAccountScope func(diskMap, mergedMap map[string]any) error `json:"-"`
 }
 
 // SetMetadata allows external callers to inject metadata into the storage before saving.
@@ -288,16 +292,30 @@ func (ts *CodexTokenStorage) SaveTokenToFile(authFilePath string) error {
 		}
 
 		existingBytes, errRead := os.ReadFile(authFilePath)
-		if errRead != nil && !os.IsNotExist(errRead) {
-			return fmt.Errorf("failed to read existing credentials: %w", errRead)
+		if errRead != nil {
+			if ts.ValidateAccountScope != nil {
+				return ts.ValidateAccountScope(nil, data)
+			}
+			if !os.IsNotExist(errRead) {
+				return fmt.Errorf("failed to read existing credentials: %w", errRead)
+			}
 		}
 		if errRead == nil {
 			var diskMap map[string]any
-			if errUnmarshal := json.Unmarshal(existingBytes, &diskMap); errUnmarshal != nil || diskMap == nil {
+			if errUnmarshal := json.Unmarshal(existingBytes, &diskMap); errUnmarshal != nil || diskMap == nil || (ts.ValidateAccountScope != nil && len(diskMap) == 0) {
+				if ts.ValidateAccountScope != nil {
+					return ts.ValidateAccountScope(nil, data)
+				}
 				return fmt.Errorf("invalid existing credential JSON")
 			}
 			if ts.RefreshPatch != nil {
-				return WriteJSONFileAtomic(authFilePath, ts.RefreshPatch.Apply(diskMap))
+				patched := ts.RefreshPatch.Apply(diskMap)
+				if ts.ValidateAccountScope != nil {
+					if errScope := ts.ValidateAccountScope(diskMap, patched); errScope != nil {
+						return errScope
+					}
+				}
+				return WriteJSONFileAtomic(authFilePath, patched)
 			}
 			merged := MergeWithDiskMap(diskMap, data)
 			if ts.ReplaceCredentials {
@@ -305,6 +323,11 @@ func (ts *CodexTokenStorage) SaveTokenToFile(authFilePath string) error {
 					if value, exists := data[key]; exists {
 						merged[key] = value
 					}
+				}
+			}
+			if ts.ValidateAccountScope != nil {
+				if errScope := ts.ValidateAccountScope(diskMap, merged); errScope != nil {
+					return errScope
 				}
 			}
 			data = merged

@@ -658,7 +658,7 @@ func TestPersistCodexAuthFileScopedRejectsMissingInvalidAndMismatchedDisk(t *tes
 		{name: "other_account", content: `{"type":"codex","account_id":"acct-other","access_token":"tok"}`},
 	}
 
-	for _, branch := range []string{"refresh_patch", "metadata_only"} {
+	for _, branch := range []string{"refresh_patch", "storage", "metadata_only"} {
 		for _, src := range sources {
 			t.Run(branch+"/"+src.name, func(t *testing.T) {
 				path := filepath.Join(t.TempDir(), "codex.json")
@@ -674,8 +674,15 @@ func TestPersistCodexAuthFileScopedRejectsMissingInvalidAndMismatchedDisk(t *tes
 					"refresh_token": "fresh-rt",
 				}
 				a := &Auth{ID: "codex.json", Provider: "codex", Metadata: meta}
-				if branch == "refresh_patch" {
+				switch branch {
+				case "refresh_patch":
 					a.CodexRefreshPatch = codex.NewCredentialRefreshPatch(meta, meta, true, false)
+				case "storage":
+					a.Storage = &codex.CodexTokenStorage{
+						AccountID:    "acct-expected",
+						AccessToken:  "fresh-tok",
+						RefreshToken: "fresh-rt",
+					}
 				}
 				handled, errPersist := PersistCodexAuthFile(ctx, path, a)
 				if !handled || !errors.Is(errPersist, ErrStaleSubscriptionObservation) {
@@ -694,6 +701,41 @@ func TestPersistCodexAuthFileScopedRejectsMissingInvalidAndMismatchedDisk(t *tes
 			})
 		}
 	}
+
+	// Unreadable/missing parent directory fails closed with ErrStaleSubscriptionObservation when scoped.
+	t.Run("refresh_patch/inaccessible_parent_dir_fails_closed", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "nonexistent-subdir", "codex.json")
+		meta := map[string]any{"type": "codex", "account_id": "acct-expected", "access_token": "fresh-tok"}
+		a := &Auth{
+			ID:                "codex.json",
+			Provider:          "codex",
+			Metadata:          meta,
+			CodexRefreshPatch: codex.NewCredentialRefreshPatch(meta, meta, true, false),
+		}
+		handled, errPersist := PersistCodexAuthFile(ctx, path, a)
+		if !handled || !errors.Is(errPersist, ErrStaleSubscriptionObservation) {
+			t.Fatalf("handled=%v err=%v, want true / ErrStaleSubscriptionObservation", handled, errPersist)
+		}
+	})
+
+	// Unscoped refresh-patch save preserves existing behavior for `{}` source files.
+	t.Run("refresh_patch/unscoped_empty_object_preserved", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "codex.json")
+		if errWrite := os.WriteFile(path, []byte("{}"), 0o600); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+		meta := map[string]any{"type": "codex", "account_id": "acct-expected", "access_token": "fresh-tok", "refresh_token": "fresh-rt"}
+		a := &Auth{
+			ID:                "codex.json",
+			Provider:          "codex",
+			Metadata:          meta,
+			CodexRefreshPatch: codex.NewCredentialRefreshPatch(meta, meta, true, false),
+		}
+		handled, errPersist := PersistCodexAuthFile(context.Background(), path, a)
+		if !handled || errPersist != nil {
+			t.Fatalf("unscoped empty-object refresh failed: handled=%v err=%v", handled, errPersist)
+		}
+	})
 
 	// Metadata-only scoped save must also reject an outgoing auth whose account mismatches.
 	t.Run("metadata_only/outgoing_account_mismatch", func(t *testing.T) {

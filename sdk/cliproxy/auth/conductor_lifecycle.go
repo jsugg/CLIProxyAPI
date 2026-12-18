@@ -766,8 +766,10 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	existingBeforeSave := existing.Clone()
 	refreshPatchBeforeSave := auth.CodexRefreshPatch
 	persistMetaMint := (mode == updateModePrepare || mode == updateModeRefresh) && strings.EqualFold(strings.TrimSpace(auth.Provider), "meta")
+	expectedCodexAcct, scopedCodex := ExpectedCodexAccountIDFromContext(ctx)
+	scopedCodex = scopedCodex && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex")
 	if errPersist := m.persistLocked(ctx, auth); errPersist != nil {
-		if errors.Is(errPersist, ErrStaleSubscriptionObservation) {
+		if errors.Is(errPersist, ErrStaleSubscriptionObservation) || scopedCodex {
 			m.mu.Unlock()
 			return nil, false, true, false, ErrStaleSubscriptionObservation
 		}
@@ -779,7 +781,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		// Ordinary persistence failures remain non-fatal, but never silent.
 		log.WithFields(log.Fields{"auth_id": auth.ID, "credential": auth.ID, "provider": auth.Provider}).Warnf("failed to persist updated auth %s (%s): %v", auth.Provider, auth.ID, errPersist)
 	}
-	if expectedAcct, scoped := ExpectedCodexAccountIDFromContext(ctx); scoped && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") && CodexEffectiveAccountID(auth) != expectedAcct {
+	if scopedCodex && CodexEffectiveAccountID(auth) != expectedCodexAcct {
 		m.mu.Unlock()
 		return nil, false, true, false, ErrStaleSubscriptionObservation
 	}

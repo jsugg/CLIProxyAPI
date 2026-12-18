@@ -41,10 +41,11 @@ func PersistCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, e
 		SetMetadata(map[string]any)
 	}
 
+	expectedAcct, scoped := ExpectedCodexAccountIDFromContext(ctx)
+
 	switch {
 	case auth.CodexRefreshPatch != nil:
 		errRefresh := codex.WithFileLock(path, func() error {
-			expectedAcct, scoped := ExpectedCodexAccountIDFromContext(ctx)
 			existing, errRead := os.ReadFile(path)
 			if errRead != nil {
 				if scoped {
@@ -61,7 +62,7 @@ func PersistCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, e
 				return fmt.Errorf("auth filestore: read refresh source failed: %w", errRead)
 			}
 			var diskMap map[string]any
-			if errUnmarshal := json.Unmarshal(existing, &diskMap); errUnmarshal != nil || len(diskMap) == 0 {
+			if errUnmarshal := json.Unmarshal(existing, &diskMap); errUnmarshal != nil || diskMap == nil || (scoped && len(diskMap) == 0) {
 				if scoped {
 					return ErrStaleSubscriptionObservation
 				}
@@ -82,6 +83,9 @@ func PersistCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, e
 			return nil
 		})
 		if errRefresh != nil {
+			if scoped {
+				return true, ErrStaleSubscriptionObservation
+			}
 			return true, errRefresh
 		}
 		auth.CodexRefreshPatch = nil
@@ -95,32 +99,34 @@ func PersistCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, e
 		if auth.Metadata == nil {
 			auth.Metadata = make(map[string]any)
 		}
-		if expectedAcct, scoped := ExpectedCodexAccountIDFromContext(ctx); scoped {
-			if CodexEffectiveAccountID(auth) != expectedAcct {
-				return true, ErrStaleSubscriptionObservation
-			}
-			existing, errRead := os.ReadFile(path)
-			if errRead != nil || len(existing) == 0 {
-				return true, ErrStaleSubscriptionObservation
-			}
-			var diskMap map[string]any
-			if errUnmarshal := json.Unmarshal(existing, &diskMap); errUnmarshal != nil || len(diskMap) == 0 {
-				return true, ErrStaleSubscriptionObservation
-			}
-			if CodexEffectiveAccountID(&Auth{Provider: "codex", Metadata: diskMap}) != expectedAcct {
-				return true, ErrStaleSubscriptionObservation
-			}
-		}
 		auth.Metadata["disabled"] = auth.Disabled
 		if storage, ok := auth.Storage.(*codex.CodexTokenStorage); ok && storage != nil {
 			clonedStorage := *storage
 			clonedStorage.ReplaceCredentials = HasAuthCreationIntent(ctx)
+			if scoped {
+				if CodexEffectiveAccountID(auth) != expectedAcct {
+					return true, ErrStaleSubscriptionObservation
+				}
+				clonedStorage.ValidateAccountScope = func(diskMap, mergedMap map[string]any) error {
+					if len(diskMap) == 0 ||
+						CodexEffectiveAccountID(&Auth{Provider: "codex", Metadata: diskMap}) != expectedAcct ||
+						CodexEffectiveAccountID(&Auth{Provider: "codex", Metadata: mergedMap}) != expectedAcct {
+						return ErrStaleSubscriptionObservation
+					}
+					return nil
+				}
+			}
 			auth.Storage = &clonedStorage
+		} else if scoped {
+			return true, ErrStaleSubscriptionObservation
 		}
 		if setter, ok := auth.Storage.(metadataSetter); ok {
 			setter.SetMetadata(auth.Metadata)
 		}
 		if errSave := auth.Storage.SaveTokenToFile(path); errSave != nil {
+			if scoped {
+				return true, ErrStaleSubscriptionObservation
+			}
 			return true, errSave
 		}
 		if persistedBytes, errReadPersisted := os.ReadFile(path); errReadPersisted == nil && len(persistedBytes) > 0 {
@@ -135,7 +141,6 @@ func PersistCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, e
 	case auth.Metadata != nil:
 		auth.Metadata["disabled"] = auth.Disabled
 		errLock := codex.WithFileLock(path, func() error {
-			expectedAcct, scoped := ExpectedCodexAccountIDFromContext(ctx)
 			if scoped && CodexEffectiveAccountID(auth) != expectedAcct {
 				return ErrStaleSubscriptionObservation
 			}
@@ -168,6 +173,9 @@ func PersistCodexAuthFile(ctx context.Context, path string, auth *Auth) (bool, e
 			return codex.WriteJSONFileAtomic(path, auth.Metadata)
 		})
 		if errLock != nil {
+			if scoped {
+				return true, ErrStaleSubscriptionObservation
+			}
 			return true, errLock
 		}
 		return true, nil
