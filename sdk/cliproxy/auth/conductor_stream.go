@@ -219,6 +219,13 @@ func (m *Manager) recordCanceledUpstreamCooldown(ctx context.Context, auth *Auth
 	m.recordExecutionResult(context.WithoutCancel(ctx), result, auth, ephemeral)
 }
 
+func isCanceledPreservedTransientStreamError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(errorCodeFromError(err)), transientTransportErrorCode) && statusCodeFromError(err) >= http.StatusInternalServerError
+}
+
 func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, resultModel, routeModel string, headers http.Header, buffered []cliproxyexecutor.StreamChunk, remaining <-chan cliproxyexecutor.StreamChunk, aliasResult OAuthModelAliasResult, ephemeralResult bool, opts cliproxyexecutor.Options, executionSeq uint64) *cliproxyexecutor.StreamResult {
 	return m.wrapStreamResultWithCancel(ctx, auth, provider, resultModel, routeModel, headers, buffered, remaining, aliasResult, ephemeralResult, opts, executionSeq, nil)
 }
@@ -241,29 +248,54 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 		if aliasResult.ForceMapping && strings.TrimSpace(aliasResult.OriginalAlias) != "" {
 			rewriter = NewStreamRewriter(StreamRewriteOptions{RewriteModel: aliasResult.OriginalAlias})
 		}
-		emit := func(chunk cliproxyexecutor.StreamChunk) bool {
-			if chunk.Err != nil && !failed {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					if retryAfterFromError(chunk.Err) != nil {
-						m.recordCanceledUpstreamCooldown(ctx, auth, provider, resultModel, routeModel, opts, chunk.Err, ephemeralResult, executionSeq)
-						failed = true
-						return false
-					}
-					if !isRequestScopedError(chunk.Err) {
-						failed = true
-						return false
+		recordChunkError := func(chunkErr error) (action string, okAction bool, recorded bool) {
+			recordCtx := ctx
+			if ctx != nil && ctx.Err() != nil {
+				if retryAfterFromError(chunkErr) != nil {
+					m.recordCanceledUpstreamCooldown(ctx, auth, provider, resultModel, routeModel, opts, chunkErr, ephemeralResult, executionSeq)
+					return "", false, false
+				}
+				if !isRequestScopedError(chunkErr) && !isCanceledPreservedTransientStreamError(chunkErr) {
+					return "", false, false
+				}
+				recordCtx = context.WithoutCancel(ctx)
+			}
+			entry := logEntryWithRequestID(ctx)
+			warnLogUpstreamFailure(ctx, entry, provider, resultModel, auth, time.Since(streamStart), chunkErr)
+			rerr := resultErrorFromError(chunkErr)
+			action, okAction = matchRequestScopedErrorAction(auth, chunkErr, m.requestScopedErrorConfig(ctx))
+			result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: opts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
+			result.RetryAfter = retryAfterFromError(chunkErr)
+			result.CredentialScope = isCredentialScopedError(chunkErr)
+			applyRequestScopedActionToResult(action, okAction, &result)
+			m.recordExecutionResult(recordCtx, result, auth, ephemeralResult)
+			return action, okAction, true
+		}
+		drainRemaining := func(ch <-chan cliproxyexecutor.StreamChunk) {
+			if ch == nil {
+				return
+			}
+			if failed {
+				discardStreamChunks(ch)
+				return
+			}
+			go func() {
+				recorded := false
+				for chunk := range ch {
+					if chunk.Err != nil && !recorded {
+						recorded = true
+						_, _, _ = recordChunkError(chunk.Err)
 					}
 				}
+			}()
+		}
+		emit := func(chunk cliproxyexecutor.StreamChunk) bool {
+			if chunk.Err != nil && !failed {
 				failed = true
-				entry := logEntryWithRequestID(ctx)
-				warnLogUpstreamFailure(ctx, entry, provider, resultModel, auth, time.Since(streamStart), chunk.Err)
-				rerr := resultErrorFromError(chunk.Err)
-				action, okAction := matchRequestScopedErrorAction(auth, chunk.Err, m.requestScopedErrorConfig(ctx))
-				result := Result{AuthID: auth.ID, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: opts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
-				result.RetryAfter = retryAfterFromError(chunk.Err)
-				result.CredentialScope = isCredentialScopedError(chunk.Err)
-				applyRequestScopedActionToResult(action, okAction, &result)
-				m.recordExecutionResult(ctx, result, auth, ephemeralResult)
+				action, okAction, recorded := recordChunkError(chunk.Err)
+				if !recorded {
+					return false
+				}
 				if okAction && !isRequestTerminatedError(chunk.Err) && !isRequestStopError(chunk.Err) && !isTOSViolationError(chunk.Err) {
 					if isRequestScopedStop(action, okAction) {
 						chunk.Err = wrapRequestStopError(chunk.Err)
@@ -337,7 +369,7 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 				if cancelAttempt != nil {
 					cancelAttempt()
 				}
-				discardStreamChunks(remaining)
+				drainRemaining(remaining)
 				return
 			}
 		}
@@ -357,7 +389,7 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 						if cancelAttempt != nil {
 							cancelAttempt()
 						}
-						discardStreamChunks(remaining)
+						drainRemaining(remaining)
 						return
 					case chunk, open = <-remaining:
 					}
@@ -375,7 +407,7 @@ func (m *Manager) wrapStreamResultWithCancel(ctx context.Context, auth *Auth, pr
 				if cancelAttempt != nil {
 					cancelAttempt()
 				}
-				discardStreamChunks(remaining)
+				drainRemaining(remaining)
 				return
 			}
 		}

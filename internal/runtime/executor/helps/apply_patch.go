@@ -3,6 +3,7 @@ package helps
 import (
 	"bytes"
 	"context"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -92,6 +93,12 @@ func StopTranslatedClaudeStream(ctx context.Context, retainedErr *error, reporte
 	select {
 	case out <- cliproxyexecutor.StreamChunk{Err: err}:
 	case <-ctx.Done():
+		timer := time.NewTimer(50 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case out <- cliproxyexecutor.StreamChunk{Err: err}:
+		case <-timer.C:
+		}
 	}
 	return true
 }
