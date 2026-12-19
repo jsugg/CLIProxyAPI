@@ -752,3 +752,94 @@ func TestFetchAntigravityAvailableModels_OmitsEmptyProject(t *testing.T) {
 		})
 	}
 }
+
+func TestParseAntigravityDiscoveredModelsAndPersistence(t *testing.T) {
+	body := []byte(`{
+		"models": {
+			"gemini-4-neon-low": {"displayName": "Gemini Neon (Low)", "maxTokens": 1048576, "maxOutputTokens": 262144, "supportsThinking": true, "supportsImages": true, "supportsVideo": true, "recommended": true},
+			"gemini-4-neon-xhigh": {"displayName": "Gemini Neon (XHigh)", "maxTokens": 1048576, "maxOutputTokens": 262144, "supportsThinking": true, "supportsImages": true, "supportsVideo": true, "recommended": true},
+			"gemini-helium-low": {"displayName": "Gemini Helium (Low)", "maxTokens": 1048576, "maxOutputTokens": 262144, "supportsThinking": true, "supportsImages": true, "supportsVideo": true, "recommended": true},
+			"gemini-helium-medium": {"displayName": "Gemini Helium (Medium)", "maxTokens": 1048576, "maxOutputTokens": 262144, "supportsThinking": true, "supportsImages": true, "supportsVideo": true, "recommended": true},
+			"gemini-helium-high": {"displayName": "Gemini Helium (High)", "maxTokens": 1048576, "maxOutputTokens": 262144, "supportsThinking": true, "supportsImages": true, "supportsVideo": true, "recommended": true},
+			"gemini-helium-xhigh": {"displayName": "Gemini Helium (XHigh)", "maxTokens": 1048576, "maxOutputTokens": 262144, "supportsThinking": true, "supportsImages": true, "supportsVideo": true, "recommended": true},
+			"gemini-nano-banana-3": {"displayName": "Nano Banana 3", "maxTokens": 131072, "maxOutputTokens": 65536, "supportsImages": true},
+			"gemini-4-hydrogen-sonar": {"maxTokens": 1048576, "maxOutputTokens": 65536, "supportsThinking": true, "supportsImages": true, "supportsVideo": true, "recommended": true},
+			"tab_flash_lite_preview": {"maxTokens": 16384, "maxOutputTokens": 4096},
+			"chat_20706": {"displayName": "Internal Chat", "maxTokens": 16384},
+			"internal-only": {"displayName": "Internal", "isInternal": true, "recommended": true},
+			"old-deprecated": {"displayName": "Old Deprecated", "recommended": true},
+			"not-in-static": {}
+		},
+		"groupedModels": {
+			"gemini-4-neon": {
+				"displayName": "Gemini Neon",
+				"supportedThinkingLevels": [
+					{"thinkingSuffix": "low", "thinkingDisplayName": "Low"},
+					{"thinkingSuffix": "xhigh", "thinkingDisplayName": "Extra High"}
+				]
+			},
+			"gemini-helium": {
+				"displayName": "Gemini Helium",
+				"supportedThinkingLevels": [
+					{"thinkingSuffix": "low", "thinkingDisplayName": "Low"},
+					{"thinkingSuffix": "medium", "thinkingDisplayName": "Medium"},
+					{"thinkingSuffix": "high", "thinkingDisplayName": "High"},
+					{"thinkingSuffix": "xhigh", "thinkingDisplayName": "Extra High"}
+				]
+			}
+		},
+		"imageGenerationModelIds": ["gemini-nano-banana-3"],
+		"deprecatedModelIds": {"old-deprecated": {"newModelId": "gemini-helium-xhigh"}},
+		"webSearchModelIds": ["gemini-4-hydrogen-sonar"]
+	}`)
+
+	hints, ok := ParseAntigravityModelCapabilityHints(body)
+	if !ok {
+		t.Fatal("ParseAntigravityModelCapabilityHints returned ok=false")
+	}
+
+	helium, ok := hints.DiscoveredModels["gemini-helium-xhigh"]
+	if !ok {
+		t.Fatalf("missing gemini-helium-xhigh in DiscoveredModels: %+v", hints.DiscoveredModels)
+	}
+	if helium.GroupID != "gemini-helium" || !helium.IsGroupCanonical || helium.GroupDisplayName != "Gemini Helium" {
+		t.Fatalf("unexpected gemini-helium-xhigh group metadata: %+v", helium)
+	}
+	if len(helium.ThinkingLevels) != 4 || helium.ThinkingLevels[0] != "low" || helium.ThinkingLevels[3] != "xhigh" {
+		t.Fatalf("unexpected gemini-helium-xhigh thinking levels: %v", helium.ThinkingLevels)
+	}
+	if helium.MaxTokens != 1048576 || helium.MaxOutputTokens != 262144 {
+		t.Fatalf("unexpected gemini-helium-xhigh limits: %+v", helium)
+	}
+
+	heliumLow, ok := hints.DiscoveredModels["gemini-helium-low"]
+	if !ok || heliumLow.IsGroupCanonical || heliumLow.GroupID != "gemini-helium" {
+		t.Fatalf("unexpected gemini-helium-low metadata: ok=%v %+v", ok, heliumLow)
+	}
+
+	banana, ok := hints.DiscoveredModels["gemini-nano-banana-3"]
+	if !ok || !banana.ImageGeneration || banana.DisplayName != "Nano Banana 3" {
+		t.Fatalf("unexpected gemini-nano-banana-3 metadata: ok=%v %+v", ok, banana)
+	}
+
+	sonar, ok := hints.DiscoveredModels["gemini-4-hydrogen-sonar"]
+	if !ok || !sonar.Recommended || !sonar.SupportsThinking {
+		t.Fatalf("unexpected gemini-4-hydrogen-sonar metadata: ok=%v %+v", ok, sonar)
+	}
+
+	for _, excluded := range []string{"tab_flash_lite_preview", "chat_20706", "internal-only", "old-deprecated", "not-in-static"} {
+		if _, found := hints.DiscoveredModels[excluded]; found {
+			t.Errorf("expected %q to be excluded from DiscoveredModels", excluded)
+		}
+	}
+
+	// Verify persistence round-trip preserves DiscoveredModels.
+	persisted := BuildPersistedAntigravityCapabilityHints("proj", "https://daily-cloudcode-pa.googleapis.com", hints)
+	parsed, ok := ParsePersistedAntigravityCapabilityHints(map[string]any{AntigravityPersistedHintsMetaKey: persisted}, "proj", "https://daily-cloudcode-pa.googleapis.com")
+	if !ok {
+		t.Fatal("ParsePersistedAntigravityCapabilityHints failed")
+	}
+	if got, ok := parsed.DiscoveredModels["gemini-helium-xhigh"]; !ok || !got.IsGroupCanonical || got.GroupDisplayName != "Gemini Helium" || len(got.ThinkingLevels) != 4 {
+		t.Fatalf("persisted round-trip lost gemini-helium-xhigh: ok=%v %+v", ok, got)
+	}
+}

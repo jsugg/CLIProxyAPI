@@ -341,14 +341,15 @@ func TestCopilotPresetAndAccountIntersectionTracksCatalogReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.refreshModelRegistrationForAuth(a)
-	check(map[string]string{gpt: copilot.Chat, future: copilot.Messages})
+	check(map[string]string{gpt: copilot.Chat, future: copilot.Messages, "account-only": copilot.Chat})
 	if route, _ := a.CopilotCatalog.Route(gpt); route.Info.Thinking != nil || route.Info.ContextLength != 1234 || len(route.Info.SupportedInputModalities) != 1 || route.DefaultVerbosity != "" {
 		t.Fatal("preset overrode explicit account capabilities or endpoint")
 	}
+	// Static catalog reloads must not drop live account-discovered models.
 	publish([]*registry.ModelInfo{futureInfo, {ID: "account-only"}})
-	check(map[string]string{future: copilot.Messages, "account-only": copilot.Chat})
+	check(map[string]string{gpt: copilot.Chat, future: copilot.Messages, "account-only": copilot.Chat})
 	publish([]*registry.ModelInfo{})
-	check(nil)
+	check(map[string]string{gpt: copilot.Chat, future: copilot.Messages, "account-only": copilot.Chat})
 }
 
 func TestCopilotColdDiscoveryOutcomes(t *testing.T) {

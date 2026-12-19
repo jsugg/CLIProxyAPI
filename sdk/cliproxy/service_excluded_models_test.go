@@ -359,8 +359,8 @@ func TestRegisterModelsForAuth_AntigravityFetchesWebSearchCapability(t *testing.
 	if agentModel != nil || staticOnlyModel != nil {
 		t.Fatal("models absent from the account catalog must not be registered")
 	}
-	if fetchedOnlyModel != nil {
-		t.Fatalf("fetched-only model should not be registered: %#v", fetchedOnlyModel)
+	if fetchedOnlyModel == nil || !fetchedOnlyModel.SupportsWebSearch || fetchedOnlyModel.DisplayName != "Fetched Only Search Model" {
+		t.Fatalf("expected live fetched-only model to be registered with web search capability, got=%#v", fetchedOnlyModel)
 	}
 }
 

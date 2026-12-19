@@ -156,9 +156,38 @@ func (c *Catalog) Routes() []Route {
 	if c == nil {
 		return nil
 	}
+	if c == PresetCatalog {
+		var routes []Route
+		for _, preset := range registry.GetCopilotModels() {
+			if route, ok := c.resolve(preset); ok {
+				routes = append(routes, route)
+			}
+		}
+		return routes
+	}
+	if len(c.models) == 0 {
+		return nil
+	}
 	var routes []Route
+	seen := make(map[string]struct{}, len(c.models))
 	for _, preset := range registry.GetCopilotModels() {
+		if preset == nil {
+			continue
+		}
+		seen[preset.ID] = struct{}{}
 		if route, ok := c.resolve(preset); ok {
+			routes = append(routes, route)
+		}
+	}
+	extras := make([]string, 0, len(c.models))
+	for id := range c.models {
+		if _, ok := seen[id]; !ok && strings.TrimSpace(id) != "" {
+			extras = append(extras, id)
+		}
+	}
+	slices.Sort(extras)
+	for _, id := range extras {
+		if route, ok := c.models[id].route(&registry.ModelInfo{ID: id}, false); ok {
 			routes = append(routes, route)
 		}
 	}
@@ -169,7 +198,18 @@ func (c *Catalog) Route(modelID string) (Route, bool) {
 	if c == nil {
 		return Route{}, false
 	}
-	return c.resolve(registry.LookupStaticModelInfoByChannel(modelID, Provider))
+	preset := registry.LookupStaticModelInfoByChannel(modelID, Provider)
+	if c == PresetCatalog {
+		return c.resolve(preset)
+	}
+	model, ok := c.models[modelID]
+	if !ok {
+		return Route{}, false
+	}
+	if preset == nil {
+		preset = &registry.ModelInfo{ID: modelID}
+	}
+	return model.route(preset, false)
 }
 
 // resolve combines a detached preset with the selected account's capabilities.
