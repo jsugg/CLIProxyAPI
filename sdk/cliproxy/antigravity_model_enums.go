@@ -67,11 +67,11 @@ func (s *Service) publishAntigravityModelEnums(ctx context.Context, auth *coreau
 	// the shared capability lock during KV I/O. The regular scan retries misses.
 	grantChanged := antigravityModelEnumGrant(auth) != entry.pendingEnumGrant
 	if !grantChanged {
-		store := coreauth.StoreAntigravityModelCatalog
+		store := coreauth.StoreAntigravityModelCatalogWithImageGen
 		if s.coreManager != nil {
-			store = s.coreManager.StoreAntigravityModelCatalog
+			store = s.coreManager.StoreAntigravityModelCatalogWithImageGen
 		}
-		if !store(ctx, auth, entry.pendingEnums, entry.pendingGroups, entry.pendingThinkingWebSearch) {
+		if !store(ctx, auth, entry.pendingEnums, entry.pendingGroups, entry.pendingThinkingWebSearch, entry.pendingImageGeneration) {
 			return
 		}
 	}
@@ -82,6 +82,7 @@ func (s *Service) publishAntigravityModelEnums(ctx context.Context, auth *coreau
 		current.pendingEnums = nil
 		current.pendingGroups = nil
 		current.pendingThinkingWebSearch = nil
+		current.pendingImageGeneration = nil
 		if grantChanged {
 			current.expiresAt = antigravityNowFunc()
 		}

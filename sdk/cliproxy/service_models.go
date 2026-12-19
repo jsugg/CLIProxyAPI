@@ -142,7 +142,11 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 			models = registry.GetAntigravityModels()
 		}
 	case "claude":
-		models = registry.GetClaudeModels()
+		if discovered := a.ActiveDiscoveredCatalog(time.Now()); discovered != nil {
+			models = discovered.CloneModels()
+		} else {
+			models = registry.GetClaudeModels()
+		}
 		if entry := resolveConfigClaudeKeyForConfig(cfg, a); entry != nil {
 			if len(entry.Models) > 0 {
 				models = buildClaudeConfigModels(entry)
@@ -157,6 +161,11 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 				models = buildCodexConfigModels(entry)
 				excluded = entry.ExcludedModels
 			}
+			break
+		}
+
+		if discovered := a.ActiveDiscoveredCatalog(time.Now()); discovered != nil {
+			models = discovered.CloneModels()
 			break
 		}
 

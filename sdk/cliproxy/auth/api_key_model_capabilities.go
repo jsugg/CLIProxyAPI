@@ -3,6 +3,7 @@ package auth
 import (
 	"maps"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -196,12 +197,39 @@ func (m *Manager) attachResolvedAPIKeyModelInfo(req cliproxyexecutor.Request, au
 
 func attachResolvedExecutionModelInfo(routing *apiKeyModelRoutingSnapshot, req cliproxyexecutor.Request, auth *Auth, routeModel, upstreamModel string, restoreExecutionModel bool) cliproxyexecutor.Request {
 	if restoreExecutionModel {
-		if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
+		if auth == nil {
+			return req
+		}
+		provider := strings.ToLower(strings.TrimSpace(auth.Provider))
+		if provider == "claude" && auth.AuthKind() == AuthKindOAuth {
+			return attachResolvedClaudeOAuthModelInfo(req, auth, req.Model)
+		}
+		if provider != "codex" {
 			return req
 		}
 		routeModel, upstreamModel = req.Model, req.Model
 	}
 	return attachResolvedAPIKeyModelInfo(routing, req, auth, routeModel, upstreamModel)
+}
+
+func attachResolvedClaudeOAuthModelInfo(req cliproxyexecutor.Request, auth *Auth, upstreamModel string) cliproxyexecutor.Request {
+	modelInfo, ok := lookupClaudeOAuthModelCapability(auth, upstreamModel)
+	if !ok {
+		_, hadAPIKey := req.Metadata[resolvedAPIKeyModelInfoMetadataKey]
+		_, hadOAuth := req.Metadata[resolvedCodexOAuthModelInfoMetadataKey]
+		if !hadAPIKey && !hadOAuth {
+			return req
+		}
+	}
+	metadata := make(map[string]any, len(req.Metadata)+1)
+	maps.Copy(metadata, req.Metadata)
+	delete(metadata, resolvedAPIKeyModelInfoMetadataKey)
+	delete(metadata, resolvedCodexOAuthModelInfoMetadataKey)
+	if ok {
+		metadata[resolvedCodexOAuthModelInfoMetadataKey] = modelInfo
+	}
+	req.Metadata = metadata
+	return req
 }
 
 func attachResolvedAPIKeyModelInfo(routing *apiKeyModelRoutingSnapshot, req cliproxyexecutor.Request, auth *Auth, routeModel, upstreamModel string) cliproxyexecutor.Request {
@@ -212,6 +240,14 @@ func attachResolvedAPIKeyModelInfo(routing *apiKeyModelRoutingSnapshot, req clip
 	metadataKey := resolvedAPIKeyModelInfoMetadataKey
 	if !ok {
 		modelInfo, ok = lookupCodexOAuthModelCapability(auth, upstreamModel)
+		metadataKey = resolvedCodexOAuthModelInfoMetadataKey
+	}
+	if !ok {
+		modelInfo, ok = lookupClaudeOAuthModelCapability(auth, upstreamModel)
+		metadataKey = resolvedCodexOAuthModelInfoMetadataKey
+	}
+	if !ok {
+		modelInfo, ok = lookupDiscoveredModelCapability(auth, upstreamModel)
 		metadataKey = resolvedCodexOAuthModelInfoMetadataKey
 	}
 	if !ok {
@@ -263,6 +299,9 @@ func lookupCodexOAuthModelCapability(auth *Auth, upstreamModel string) (*registr
 	if auth == nil || auth.AuthKind() != AuthKindOAuth || !strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
 		return nil, false
 	}
+	if modelInfo, ok := lookupDiscoveredModelCapability(auth, upstreamModel); ok {
+		return modelInfo, true
+	}
 	var models []*registry.ModelInfo
 	switch strings.ToLower(strings.TrimSpace(auth.Attributes["plan_type"])) {
 	case "plus":
@@ -276,6 +315,42 @@ func lookupCodexOAuthModelCapability(auth *Auth, upstreamModel string) (*registr
 	}
 	selected := strings.TrimSpace(thinking.ParseSuffix(strings.TrimSpace(upstreamModel)).ModelName)
 	for _, model := range models {
+		if model != nil && strings.EqualFold(model.ID, selected) {
+			return model, true
+		}
+	}
+	return nil, false
+}
+
+func lookupClaudeOAuthModelCapability(auth *Auth, upstreamModel string) (*registry.ModelInfo, bool) {
+	if auth == nil || auth.AuthKind() != AuthKindOAuth || !strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
+		return nil, false
+	}
+	if auth.ActiveDiscoveredCatalog(time.Now()) != nil {
+		return lookupDiscoveredModelCapability(auth, upstreamModel)
+	}
+	selected := strings.TrimSpace(thinking.ParseSuffix(strings.TrimSpace(upstreamModel)).ModelName)
+	for _, model := range registry.GetClaudeModels() {
+		if model != nil && strings.EqualFold(model.ID, selected) {
+			return model, true
+		}
+	}
+	return nil, false
+}
+
+func lookupDiscoveredModelCapability(auth *Auth, upstreamModel string) (*registry.ModelInfo, bool) {
+	if auth == nil {
+		return nil, false
+	}
+	discovered := auth.ActiveDiscoveredCatalog(time.Now())
+	if discovered == nil {
+		return nil, false
+	}
+	selected := strings.TrimSpace(thinking.ParseSuffix(strings.TrimSpace(upstreamModel)).ModelName)
+	if selected == "" {
+		return nil, false
+	}
+	for _, model := range discovered.CloneModels() {
 		if model != nil && strings.EqualFold(model.ID, selected) {
 			return model, true
 		}

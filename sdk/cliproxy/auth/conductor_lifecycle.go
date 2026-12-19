@@ -235,6 +235,7 @@ func (m *Manager) Register(ctx context.Context, auth *Auth) (*Auth, error) {
 	m.authEpochs[auth.ID]++
 	if auth.RegistrationEpoch != 0 {
 		auth.CopilotCatalog = nil
+		auth.DiscoveredCatalog = nil
 	}
 	auth.RegistrationEpoch = m.authEpochs[auth.ID]
 	if existing, exists := m.auths[auth.ID]; exists && existing != nil {
@@ -525,6 +526,19 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			auth.CopilotCatalog = copilot.UnavailableCatalog
 		case auth.CopilotCatalog == nil || auth.Generation < existing.Generation || isFileSnapshot:
 			auth.CopilotCatalog = existing.CopilotCatalog
+		}
+	}
+	if existing.DiscoveredCatalog != nil || auth.DiscoveredCatalog != nil {
+		switch {
+		case existing.Provider != auth.Provider || auth.Disabled || auth.Status == StatusDisabled ||
+			authAttributeString(existing, "base_url") != authAttributeString(auth, "base_url") ||
+			authAttributeString(existing, "api_key") != authAttributeString(auth, "api_key") ||
+			authMetadataString(existing, "account_id") != authMetadataString(auth, "account_id") ||
+			CodexEffectiveAccountID(existing) != CodexEffectiveAccountID(auth) ||
+			authRefreshToken(existing) != authRefreshToken(auth):
+			auth.DiscoveredCatalog = nil
+		case auth.DiscoveredCatalog == nil || auth.Generation < existing.Generation || isFileSnapshot:
+			auth.DiscoveredCatalog = existing.DiscoveredCatalog
 		}
 	}
 	if auth.Generation <= existing.Generation {
@@ -1040,6 +1054,7 @@ func (m *Manager) Load(ctx context.Context) error {
 			updateAggregatedAvailability(auth, now)
 		}
 		auth.CopilotCatalog = nil
+		auth.DiscoveredCatalog = nil
 		knownRegistration := m.authEpochs[auth.ID] != 0
 		m.authEpochs[auth.ID] = max(m.authEpochs[auth.ID], auth.RegistrationEpoch) + 1
 		auth.RegistrationEpoch = m.authEpochs[auth.ID]

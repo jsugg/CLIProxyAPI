@@ -1866,7 +1866,7 @@ func rawJSONArray(items []string) []byte {
 }
 
 func isClaudeOAuthToken(apiKey string) bool {
-	return strings.Contains(apiKey, "sk-ant-oat")
+	return claudeauth.IsOAuthToken(apiKey)
 }
 
 type claudeMCPAliasOptions struct {

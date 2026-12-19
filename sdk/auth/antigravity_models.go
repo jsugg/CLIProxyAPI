@@ -43,11 +43,34 @@ const (
 	AntigravityProbeStatusForbidden
 )
 
+// AntigravityDiscoveredModel holds live per-model metadata from fetchAvailableModels
+// so models absent from static models.json can still be published and routed.
+type AntigravityDiscoveredModel struct {
+	ID               string
+	DisplayName      string
+	GroupID          string
+	GroupDisplayName string
+	IsGroupCanonical bool
+	ThinkingLevels   []string
+	MaxTokens        int
+	MaxOutputTokens  int
+	SupportsThinking bool
+	SupportsImages   bool
+	SupportsVideo    bool
+	ImageGeneration  bool
+	Recommended      bool
+	AgentListed      bool
+}
+
 // AntigravityModelCapabilityHints holds normalized per-account model IDs and web-search capability IDs.
 type AntigravityModelCapabilityHints struct {
 	WebSearchModelIDs map[string]struct{}
 	// Nil means unknown; an empty non-nil set is an authoritative empty catalog.
 	ModelIDs map[string]struct{}
+	// DiscoveredModels holds normalized live model metadata keyed by normalized ID.
+	DiscoveredModels map[string]AntigravityDiscoveredModel
+	// ImageGenerationModelIDs records upstream model IDs listed in imageGenerationModelIds.
+	ImageGenerationModelIDs map[string]bool
 	// ModelEnums maps upstream model IDs to their advertised model enum strings.
 	ModelEnums map[string]string
 	// ThinkingGroups maps catalog group IDs and declared variant suffixes to output token limits.
@@ -65,15 +88,25 @@ func (h AntigravityModelCapabilityHints) Clone() AntigravityModelCapabilityHints
 	for group, levels := range groups {
 		groups[group] = maps.Clone(levels)
 	}
+	var discovered map[string]AntigravityDiscoveredModel
+	if h.DiscoveredModels != nil {
+		discovered = make(map[string]AntigravityDiscoveredModel, len(h.DiscoveredModels))
+		for k, v := range h.DiscoveredModels {
+			v.ThinkingLevels = slices.Clone(v.ThinkingLevels)
+			discovered[k] = v
+		}
+	}
 	return AntigravityModelCapabilityHints{
-		WebSearchModelIDs: maps.Clone(h.WebSearchModelIDs),
-		ModelIDs:          maps.Clone(h.ModelIDs),
-		ModelEnums:        maps.Clone(h.ModelEnums),
-		ThinkingGroups:    groups,
-		ThinkingWebSearch: maps.Clone(h.ThinkingWebSearch),
-		UpdatedAt:         h.UpdatedAt,
-		ExpiresAt:         h.ExpiresAt,
-		RouteFingerprint:  h.RouteFingerprint,
+		WebSearchModelIDs:       maps.Clone(h.WebSearchModelIDs),
+		ModelIDs:                maps.Clone(h.ModelIDs),
+		DiscoveredModels:        discovered,
+		ImageGenerationModelIDs: maps.Clone(h.ImageGenerationModelIDs),
+		ModelEnums:              maps.Clone(h.ModelEnums),
+		ThinkingGroups:          groups,
+		ThinkingWebSearch:       maps.Clone(h.ThinkingWebSearch),
+		UpdatedAt:               h.UpdatedAt,
+		ExpiresAt:               h.ExpiresAt,
+		RouteFingerprint:        h.RouteFingerprint,
 	}
 }
 
@@ -277,6 +310,7 @@ func ParseAntigravityModelCapabilityHints(body []byte) (AntigravityModelCapabili
 	var modelIDs map[string]struct{}
 	var modelEnums map[string]string
 	var thinkingGroups map[string]map[string]int
+	var discoveredModels map[string]AntigravityDiscoveredModel
 	if modelsResult.Exists() && modelsResult.Type != ojson.Null {
 		if !modelsResult.IsObject() {
 			return AntigravityModelCapabilityHints{}, false
@@ -299,16 +333,226 @@ func ParseAntigravityModelCapabilityHints(body []byte) (AntigravityModelCapabili
 				modelEnums[strings.Clone(id)] = strings.Clone(value.Str)
 			}
 		}
-		thinkingGroups = parseAntigravityThinkingGroups(top.Get("groupedModels"), modelMap)
+		deprecated := parseAntigravityDeprecatedModelIDs(top.Get("deprecatedModelIds"))
+		thinkingGroups = parseAntigravityThinkingGroups(top.Get("groupedModels"), modelMap, deprecated)
+		discoveredModels = parseAntigravityDiscoveredModels(top, modelMap, deprecated)
 	}
+	imageGenModels := parseAntigravityImageGenerationModelIDs(top.Get("imageGenerationModelIds"))
 
 	return AntigravityModelCapabilityHints{
-		WebSearchModelIDs: webSearchModels,
-		ModelIDs:          modelIDs,
-		ModelEnums:        modelEnums,
-		ThinkingGroups:    thinkingGroups,
-		ThinkingWebSearch: antigravityThinkingWebSearch(thinkingGroups, webSearchItems),
+		WebSearchModelIDs:       webSearchModels,
+		ModelIDs:                modelIDs,
+		DiscoveredModels:        discoveredModels,
+		ImageGenerationModelIDs: imageGenModels,
+		ModelEnums:              modelEnums,
+		ThinkingGroups:          thinkingGroups,
+		ThinkingWebSearch:       antigravityThinkingWebSearch(thinkingGroups, webSearchItems),
 	}, true
+}
+
+func parseAntigravityDeprecatedModelIDs(dep ojson.Result) map[string]struct{} {
+	deprecated := make(map[string]struct{})
+	if dep.IsObject() {
+		dep.ForEach(func(key, _ ojson.Result) bool {
+			if norm := NormalizeAntigravityModelID(key.Str); norm != "" {
+				deprecated[norm] = struct{}{}
+			}
+			return true
+		})
+	}
+	return deprecated
+}
+
+func parseAntigravityImageGenerationModelIDs(raw ojson.Result) map[string]bool {
+	if !raw.IsArray() {
+		return nil
+	}
+	var out map[string]bool
+	for _, item := range raw.Array() {
+		if item.Type != ojson.String {
+			continue
+		}
+		if norm := NormalizeAntigravityModelID(item.Str); norm != "" {
+			if out == nil {
+				out = make(map[string]bool)
+			}
+			out[norm] = true
+		}
+	}
+	return out
+}
+
+func antigravityThinkingLevelRank(level string) int {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "minimal":
+		return 1
+	case "low":
+		return 2
+	case "medium":
+		return 3
+	case "high":
+		return 4
+	case "max":
+		return 5
+	case "xhigh":
+		return 6
+	default:
+		return 0
+	}
+}
+
+func isAntigravityInternalModelID(normID string) bool {
+	return strings.HasPrefix(normID, "tab_") || strings.HasPrefix(normID, "chat_") || normID == "gemini-2.5-flash-thinking"
+}
+
+func parseAntigravityDiscoveredModels(top ojson.Result, modelMap map[string]ojson.Result, deprecated map[string]struct{}) map[string]AntigravityDiscoveredModel {
+	if len(modelMap) == 0 {
+		return nil
+	}
+	imageGen := make(map[string]struct{})
+	if img := top.Get("imageGenerationModelIds"); img.IsArray() {
+		for _, item := range img.Array() {
+			if item.Type == ojson.String {
+				if norm := NormalizeAntigravityModelID(item.Str); norm != "" {
+					imageGen[norm] = struct{}{}
+				}
+			}
+		}
+	}
+	agentListed := make(map[string]struct{})
+	if sorts := top.Get("agentModelSorts"); sorts.IsArray() {
+		for _, sortEntry := range sorts.Array() {
+			for _, grp := range sortEntry.Get("groups").Array() {
+				for _, item := range grp.Get("modelIds").Array() {
+					if item.Type == ojson.String {
+						if norm := NormalizeAntigravityModelID(item.Str); norm != "" {
+							agentListed[norm] = struct{}{}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	type groupMeta struct {
+		id          string
+		displayName string
+		levels      []string
+		canonicalID string
+	}
+	memberGroup := make(map[string]groupMeta)
+	if grouped := top.Get("groupedModels"); grouped.IsObject() {
+		grouped.ForEach(func(key, entry ojson.Result) bool {
+			groupID := strings.TrimSpace(key.Str)
+			if groupID == "" || len(groupID) >= antigravityMaxModelIDBytes || !entry.IsObject() {
+				return true
+			}
+			declared := entry.Get("supportedThinkingLevels")
+			if !declared.IsArray() {
+				return true
+			}
+			var levels []string
+			var members []string
+			canonicalID := ""
+			canonicalRank := -1
+			declared.ForEach(func(_, item ojson.Result) bool {
+				if !item.IsObject() {
+					return true
+				}
+				suffix := item.Get("thinkingSuffix")
+				if suffix.Type != ojson.String || len(groupID)+1+len(suffix.Str) > antigravityMaxModelIDBytes || !antigravitycatalog.ValidThinkingSuffix(suffix.Str) {
+					return true
+				}
+				level := strings.ToLower(strings.TrimSpace(suffix.Str))
+				memberID := groupID + "-" + level
+				member, exists := modelMap[memberID]
+				if !exists || !member.IsObject() {
+					return true
+				}
+				normMember := NormalizeAntigravityModelID(memberID)
+				if normMember == "" || member.Get("isInternal").Bool() || isAntigravityInternalModelID(normMember) {
+					return true
+				}
+				if _, isDeprecated := deprecated[normMember]; isDeprecated {
+					return true
+				}
+				levels = append(levels, strings.Clone(level))
+				members = append(members, normMember)
+				rank := antigravityThinkingLevelRank(level)
+				if rank >= canonicalRank {
+					canonicalRank = rank
+					canonicalID = normMember
+				}
+				return true
+			})
+			if len(members) == 0 {
+				return true
+			}
+			meta := groupMeta{
+				id:          strings.Clone(groupID),
+				displayName: strings.Clone(strings.TrimSpace(entry.Get("displayName").Str)),
+				levels:      levels,
+				canonicalID: canonicalID,
+			}
+			for _, m := range members {
+				memberGroup[m] = meta
+			}
+			return true
+		})
+	}
+
+	var discovered map[string]AntigravityDiscoveredModel
+	for id, entry := range modelMap {
+		normID := NormalizeAntigravityModelID(id)
+		if normID == "" || !entry.IsObject() {
+			continue
+		}
+		if entry.Get("isInternal").Bool() || isAntigravityInternalModelID(normID) {
+			continue
+		}
+		if _, isDeprecated := deprecated[normID]; isDeprecated {
+			continue
+		}
+		displayName := strings.Clone(strings.TrimSpace(entry.Get("displayName").Str))
+		recommended := entry.Get("recommended").Bool()
+		_, isImageGen := imageGen[normID]
+		_, isAgentListed := agentListed[normID]
+		gm, inGroup := memberGroup[normID]
+		if !inGroup && displayName == "" && !recommended && !isImageGen && !isAgentListed {
+			continue
+		}
+		rec := AntigravityDiscoveredModel{
+			ID:               strings.Clone(strings.TrimSpace(id)),
+			DisplayName:      displayName,
+			SupportsThinking: entry.Get("supportsThinking").Bool(),
+			SupportsImages:   entry.Get("supportsImages").Bool(),
+			SupportsVideo:    entry.Get("supportsVideo").Bool(),
+			ImageGeneration:  isImageGen,
+			Recommended:      recommended,
+			AgentListed:      isAgentListed,
+		}
+		if maxTok := entry.Get("maxTokens"); maxTok.Type == ojson.Number {
+			if n, err := strconv.Atoi(maxTok.Raw); err == nil && n > 0 {
+				rec.MaxTokens = n
+			}
+		}
+		if maxOut := entry.Get("maxOutputTokens"); maxOut.Type == ojson.Number {
+			if n, err := strconv.Atoi(maxOut.Raw); err == nil && n > 0 {
+				rec.MaxOutputTokens = n
+			}
+		}
+		if inGroup {
+			rec.GroupID = gm.id
+			rec.GroupDisplayName = gm.displayName
+			rec.IsGroupCanonical = normID == gm.canonicalID
+			rec.ThinkingLevels = slices.Clone(gm.levels)
+		}
+		if discovered == nil {
+			discovered = make(map[string]AntigravityDiscoveredModel)
+		}
+		discovered[normID] = rec
+	}
+	return discovered
 }
 
 func antigravityThinkingWebSearch(groups map[string]map[string]int, items []ojson.Result) map[string]bool {
@@ -335,7 +579,7 @@ func antigravityThinkingWebSearch(groups map[string]map[string]int, items []ojso
 	return supported
 }
 
-func parseAntigravityThinkingGroups(groupedModels ojson.Result, models map[string]ojson.Result) map[string]map[string]int {
+func parseAntigravityThinkingGroups(groupedModels ojson.Result, models map[string]ojson.Result, deprecated map[string]struct{}) map[string]map[string]int {
 	if !groupedModels.IsObject() || len(models) == 0 {
 		return nil
 	}
@@ -359,8 +603,16 @@ func parseAntigravityThinkingGroups(groupedModels ojson.Result, models map[strin
 				return true
 			}
 			level := strings.ToLower(suffix.Str)
-			member := models[group+"-"+level]
+			memberID := group + "-" + level
+			member := models[memberID]
 			if !member.IsObject() {
+				return true
+			}
+			normMember := NormalizeAntigravityModelID(memberID)
+			if normMember == "" || member.Get("isInternal").Bool() || isAntigravityInternalModelID(normMember) {
+				return true
+			}
+			if _, isDeprecated := deprecated[normMember]; isDeprecated {
 				return true
 			}
 			// Zero records a declared member that is not eligible as a switch target.
@@ -438,6 +690,69 @@ func BuildPersistedAntigravityCapabilityHints(project, endpoint string, hints An
 			value["web_search_model_ids"] = webSearchItems
 		}
 	}
+	if len(hints.DiscoveredModels) > 0 {
+		keys := make([]string, 0, len(hints.DiscoveredModels))
+		for k := range hints.DiscoveredModels {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		items := make([]any, 0, len(keys))
+		for _, k := range keys {
+			m := hints.DiscoveredModels[k]
+			id := strings.TrimSpace(m.ID)
+			if id == "" || len(id) > antigravityMaxModelIDBytes {
+				continue
+			}
+			entry := map[string]any{"id": id}
+			if m.DisplayName != "" {
+				entry["display_name"] = m.DisplayName
+			}
+			if m.GroupID != "" {
+				entry["group_id"] = m.GroupID
+			}
+			if m.GroupDisplayName != "" {
+				entry["group_display_name"] = m.GroupDisplayName
+			}
+			if m.IsGroupCanonical {
+				entry["is_group_canonical"] = true
+			}
+			if len(m.ThinkingLevels) > 0 {
+				lvls := make([]any, len(m.ThinkingLevels))
+				for i, l := range m.ThinkingLevels {
+					lvls[i] = l
+				}
+				entry["thinking_levels"] = lvls
+			}
+			if m.MaxTokens > 0 {
+				entry["max_tokens"] = m.MaxTokens
+			}
+			if m.MaxOutputTokens > 0 {
+				entry["max_output_tokens"] = m.MaxOutputTokens
+			}
+			if m.SupportsThinking {
+				entry["supports_thinking"] = true
+			}
+			if m.SupportsImages {
+				entry["supports_images"] = true
+			}
+			if m.SupportsVideo {
+				entry["supports_video"] = true
+			}
+			if m.ImageGeneration {
+				entry["image_generation"] = true
+			}
+			if m.Recommended {
+				entry["recommended"] = true
+			}
+			if m.AgentListed {
+				entry["agent_listed"] = true
+			}
+			items = append(items, entry)
+		}
+		if len(items) > 0 {
+			value["discovered_models"] = items
+		}
+	}
 	return value
 }
 
@@ -479,13 +794,95 @@ func ParsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedP
 		webSearchModels = parsedWebSearch
 	}
 	routeFingerprint, _ := rawMap["route_fingerprint"].(string)
+	discoveredModels := parsePersistedAntigravityDiscoveredModels(rawMap["discovered_models"])
+	var imageGenModels map[string]bool
+	for normID, m := range discoveredModels {
+		if m.ImageGeneration {
+			if imageGenModels == nil {
+				imageGenModels = make(map[string]bool)
+			}
+			imageGenModels[normID] = true
+		}
+	}
 	return AntigravityModelCapabilityHints{
-		ModelIDs:          modelIDs,
-		WebSearchModelIDs: webSearchModels,
-		UpdatedAt:         parsePersistedAntigravityTime(rawMap["updated_at"]),
-		ExpiresAt:         parsePersistedAntigravityTime(rawMap["expires_at"]),
-		RouteFingerprint:  strings.TrimSpace(routeFingerprint),
+		ModelIDs:                modelIDs,
+		DiscoveredModels:        discoveredModels,
+		ImageGenerationModelIDs: imageGenModels,
+		WebSearchModelIDs:       webSearchModels,
+		UpdatedAt:               parsePersistedAntigravityTime(rawMap["updated_at"]),
+		ExpiresAt:               parsePersistedAntigravityTime(rawMap["expires_at"]),
+		RouteFingerprint:        strings.TrimSpace(routeFingerprint),
 	}, true
+}
+
+func parsePersistedAntigravityDiscoveredModels(raw any) map[string]AntigravityDiscoveredModel {
+	items, ok := raw.([]any)
+	if !ok || len(items) == 0 || len(items) > antigravityMaxCatalogModels {
+		return nil
+	}
+	var out map[string]AntigravityDiscoveredModel
+	for _, item := range items {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		id, _ := entry["id"].(string)
+		id = strings.TrimSpace(id)
+		normID := NormalizeAntigravityModelID(id)
+		if normID == "" {
+			continue
+		}
+		rec := AntigravityDiscoveredModel{
+			ID:               id,
+			DisplayName:      persistedString(entry["display_name"]),
+			GroupID:          persistedString(entry["group_id"]),
+			GroupDisplayName: persistedString(entry["group_display_name"]),
+			IsGroupCanonical: persistedBool(entry["is_group_canonical"]),
+			MaxTokens:        persistedInt(entry["max_tokens"]),
+			MaxOutputTokens:  persistedInt(entry["max_output_tokens"]),
+			SupportsThinking: persistedBool(entry["supports_thinking"]),
+			SupportsImages:   persistedBool(entry["supports_images"]),
+			SupportsVideo:    persistedBool(entry["supports_video"]),
+			ImageGeneration:  persistedBool(entry["image_generation"]),
+			Recommended:      persistedBool(entry["recommended"]),
+			AgentListed:      persistedBool(entry["agent_listed"]),
+		}
+		if rawLevels, ok := entry["thinking_levels"].([]any); ok {
+			for _, lv := range rawLevels {
+				if s, ok := lv.(string); ok && strings.TrimSpace(s) != "" {
+					rec.ThinkingLevels = append(rec.ThinkingLevels, strings.TrimSpace(s))
+				}
+			}
+		}
+		if out == nil {
+			out = make(map[string]AntigravityDiscoveredModel, len(items))
+		}
+		out[normID] = rec
+	}
+	return out
+}
+
+func persistedString(v any) string {
+	s, _ := v.(string)
+	return strings.TrimSpace(s)
+}
+
+func persistedBool(v any) bool {
+	b, _ := v.(bool)
+	return b
+}
+
+func persistedInt(v any) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	default:
+		return 0
+	}
 }
 
 func parsePersistedAntigravityTime(raw any) time.Time {

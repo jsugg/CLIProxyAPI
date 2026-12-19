@@ -16,7 +16,7 @@ func TestResolveAccountEndpoint(t *testing.T) {
 		{"local preference allowed", `{"id":"claude-fable-5.1","supported_endpoints":["/responses","/v1/messages"]}`, Messages},
 		{"known model field absent", `{"id":"claude-fable-5.1"}`, Messages},
 		{"explicit empty", `{"id":"claude-fable-5.1","supported_endpoints":[]}`, ""},
-		{"upstream-only model", `{"id":"new","supported_endpoints":["/chat/completions","/v1/messages","/responses"]}`, ""},
+		{"upstream-only model", `{"id":"new","supported_endpoints":["/chat/completions","/v1/messages","/responses"]}`, Responses},
 		{"unknown model without endpoints", `{"id":"new"}`, ""},
 		{"unsupported protocol", `{"id":"claude-fable-5.1","supported_endpoints":["ws:/responses","/interactions"]}`, ""},
 		{"not authorized", `{"id":"claude-fable-5.1","policy":{"state":"disabled"}}`, ""},
@@ -98,5 +98,97 @@ func TestTokenTrustedEndpoint(t *testing.T) {
 		if _, err := token.API(); err == nil {
 			t.Fatalf("accepted endpoint %q", bad)
 		}
+	}
+}
+
+func TestLiveCatalogDiscoversUpstreamOnlyModels(t *testing.T) {
+	raw := `[
+		{
+			"id": "gpt-7-frontier",
+			"name": "GPT-7 Frontier",
+			"supported_endpoints": ["/responses", "ws:/responses"],
+			"model_picker_enabled": true,
+			"default_reasoning_effort": "medium",
+			"capabilities": {
+				"type": "chat",
+				"supports": {"vision": true, "reasoning_effort": ["low", "medium", "high"]},
+				"limits": {"max_context_window_tokens": 400000, "max_prompt_tokens": 350000, "max_output_tokens": 64000}
+			}
+		},
+		{
+			"id": "claude-omega-6",
+			"name": "Claude Omega 6",
+			"supported_endpoints": ["/v1/messages", "/chat/completions"],
+			"model_picker_enabled": true,
+			"policy": {"state": "enabled"},
+			"capabilities": {
+				"type": "chat",
+				"supports": {"vision": true, "adaptive_thinking": "adaptive_only", "reasoning_effort": ["low", "high"]},
+				"limits": {"max_context_window_tokens": 1000000, "max_output_tokens": 128000}
+			}
+		},
+		{
+			"id": "gpt-hidden-utility",
+			"name": "GPT Hidden Utility",
+			"supported_endpoints": ["/responses"],
+			"model_picker_enabled": false,
+			"capabilities": {"type": "chat"}
+		},
+		{
+			"id": "text-embedding-4",
+			"name": "Embedding 4",
+			"supported_endpoints": ["/embeddings"],
+			"model_picker_enabled": true,
+			"capabilities": {"type": "embeddings"}
+		}
+	]`
+	var models []Model
+	if err := json.Unmarshal([]byte(raw), &models); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	catalog := NewCatalog(models, now)
+	routes := catalog.Active(now).Routes()
+	byID := make(map[string]Route, len(routes))
+	for _, r := range routes {
+		byID[r.Info.ID] = r
+	}
+	if len(byID) != 2 {
+		t.Fatalf("Routes() returned %d models (%v), want 2 (gpt-7-frontier, claude-omega-6)", len(byID), byID)
+	}
+
+	gpt, ok := byID["gpt-7-frontier"]
+	if !ok {
+		t.Fatal("missing discovered gpt-7-frontier route")
+	}
+	if gpt.Endpoint != Responses || gpt.Info.DisplayName != "GPT-7 Frontier" || gpt.Info.ContextLength != 400000 || gpt.Info.MaxCompletionTokens != 64000 {
+		t.Fatalf("unexpected gpt-7-frontier route: %+v info=%+v", gpt, gpt.Info)
+	}
+	if gpt.DefaultEffort != "medium" || gpt.Info.Thinking == nil || !slices.Equal(gpt.Info.Thinking.Levels, []string{"low", "medium", "high"}) {
+		t.Fatalf("unexpected gpt-7-frontier thinking: effort=%q thinking=%+v", gpt.DefaultEffort, gpt.Info.Thinking)
+	}
+	if !slices.Equal(gpt.Info.SupportedInputModalities, []string{"TEXT", "IMAGE"}) {
+		t.Fatalf("unexpected gpt-7-frontier modalities: %v", gpt.Info.SupportedInputModalities)
+	}
+
+	claude, ok := byID["claude-omega-6"]
+	if !ok {
+		t.Fatal("missing discovered claude-omega-6 route")
+	}
+	if claude.Endpoint != Messages || claude.Info.Thinking == nil || claude.Info.Thinking.ZeroAllowed || !slices.Equal(claude.Info.Thinking.Levels, []string{"low", "high"}) {
+		t.Fatalf("unexpected claude-omega-6 route: %+v thinking=%+v", claude, claude.Info.Thinking)
+	}
+
+	if _, ok := catalog.Active(now).Route("gpt-7-frontier"); !ok {
+		t.Fatal("Route(gpt-7-frontier) failed")
+	}
+	if _, ok := catalog.Active(now).Route("gpt-hidden-utility"); ok {
+		t.Fatal("Route(gpt-hidden-utility) should be rejected")
+	}
+	if len(UnavailableCatalog.Routes()) != 0 {
+		t.Fatal("UnavailableCatalog.Routes() should be empty")
+	}
+	if len(PresetCatalog.Routes()) == 0 {
+		t.Fatal("PresetCatalog.Routes() should retain preset fallback models")
 	}
 }

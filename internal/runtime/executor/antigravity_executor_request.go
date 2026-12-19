@@ -65,7 +65,8 @@ func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, aut
 			return errValidate
 		}
 		prepared.model, prepared.originalPayload = model, original
-		envelope := sdktranslator.RequestEnvelope{Format: from, Model: model.ID, Body: original, Stream: stream, ModelInfo: model.TranslationModelInfo(req, baseModel, from)}
+		effectiveStream := stream || (!countTokens && model.ImageGeneration)
+		envelope := sdktranslator.RequestEnvelope{Format: from, Model: model.ID, Body: original, Stream: effectiveStream, ModelInfo: model.TranslationModelInfo(req, baseModel, from)}
 		if countTokens {
 			translated := helps.TranslateRequestEnvelopeWithCodexMultiAgentV2(translateCtx, opts.Headers, e.cfg, from, to, envelope)
 			if translated.Err != nil {
@@ -960,7 +961,7 @@ func geminiToAntigravityDocForAuth(doc *ojson.Doc, selection cliproxyauth.Antigr
 	helps.SetStringIfDifferentDoc(doc, "model", modelName)
 	helps.SetStringIfDifferentDoc(doc, "userAgent", "antigravity")
 
-	isImageModel := strings.Contains(strings.ToLower(modelName), "image")
+	isImageModel := selection.ImageGeneration || strings.Contains(strings.ToLower(modelName), "image")
 	reqType := strings.TrimSpace(doc.Get("requestType").String())
 	if reqType == "" {
 		if isImageModel {

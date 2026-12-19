@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,6 +54,7 @@ type antigravityCapabilityCacheEntry struct {
 	pendingEnums             map[string]string
 	pendingGroups            map[string]map[string]int
 	pendingThinkingWebSearch map[string]bool
+	pendingImageGeneration   map[string]bool
 	pendingEnumGrant         [sha256.Size]byte
 	checkSeededEnums         bool
 	pending                  bool
@@ -240,9 +242,11 @@ type antigravityModelCapabilityHints struct {
 	WebSearchModelIDs map[string]struct{}
 	// Nil means unknown; an empty non-nil set is an authoritative empty catalog.
 	ModelIDs          map[string]struct{}
-	modelEnums        map[string]string
-	thinkingGroups    map[string]map[string]int
-	thinkingWebSearch map[string]bool
+	discoveredModels        map[string]sdkauth.AntigravityDiscoveredModel
+	imageGenerationModelIDs map[string]bool
+	modelEnums              map[string]string
+	thinkingGroups          map[string]map[string]int
+	thinkingWebSearch       map[string]bool
 	revision          uint64
 	updatedAt         time.Time
 	expiresAt         time.Time
@@ -250,9 +254,18 @@ type antigravityModelCapabilityHints struct {
 }
 
 func (h antigravityModelCapabilityHints) clone() antigravityModelCapabilityHints {
+	var discovered map[string]sdkauth.AntigravityDiscoveredModel
+	if h.discoveredModels != nil {
+		discovered = make(map[string]sdkauth.AntigravityDiscoveredModel, len(h.discoveredModels))
+		for k, v := range h.discoveredModels {
+			v.ThinkingLevels = slices.Clone(v.ThinkingLevels)
+			discovered[k] = v
+		}
+	}
 	return antigravityModelCapabilityHints{
 		WebSearchModelIDs: maps.Clone(h.WebSearchModelIDs),
 		ModelIDs:          maps.Clone(h.ModelIDs),
+		discoveredModels:  discovered,
 		revision:          h.revision,
 		updatedAt:         h.updatedAt,
 		expiresAt:         h.expiresAt,
@@ -448,6 +461,7 @@ func (s *Service) persistAntigravityCapabilityHints(ctx context.Context, auth *c
 func buildPersistedAntigravityCapabilityHintsValue(project, endpoint string, hints antigravityModelCapabilityHints) map[string]any {
 	return sdkauth.BuildPersistedAntigravityCapabilityHints(project, endpoint, sdkauth.AntigravityModelCapabilityHints{
 		ModelIDs:          hints.ModelIDs,
+		DiscoveredModels:  hints.discoveredModels,
 		WebSearchModelIDs: hints.WebSearchModelIDs,
 		UpdatedAt:         hints.updatedAt,
 		ExpiresAt:         hints.expiresAt,
@@ -462,6 +476,7 @@ func parsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedP
 	}
 	return antigravityModelCapabilityHints{
 		ModelIDs:          hints.ModelIDs,
+		discoveredModels:  hints.DiscoveredModels,
 		WebSearchModelIDs: hints.WebSearchModelIDs,
 		updatedAt:         hints.UpdatedAt,
 		expiresAt:         hints.ExpiresAt,
@@ -617,11 +632,13 @@ func (s *Service) fetchAntigravityModelCapabilityHints(ctx context.Context, auth
 			current.pendingEnums = hints.modelEnums
 			current.pendingGroups = hints.thinkingGroups
 			current.pendingThinkingWebSearch = hints.thinkingWebSearch
+			current.pendingImageGeneration = hints.imageGenerationModelIDs
 			current.pendingEnumGrant = antigravityModelEnumGrant(probeAuth)
 			current.checkSeededEnums = false
 			hints.modelEnums = nil
 			hints.thinkingGroups = nil
 			hints.thinkingWebSearch = nil
+			hints.imageGenerationModelIDs = nil
 			current.hints, current.expiresAt, current.lastUsed = hints.clone(), expiresAt, now
 			antigravityCapabilityCache[cacheKey] = current
 			delete(antigravityAuthFailureCache, flightKey)
@@ -692,11 +709,13 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 		UserAgent:   userAgent,
 	})
 	return antigravityModelCapabilityHints{
-		ModelIDs:          hints.ModelIDs,
-		WebSearchModelIDs: hints.WebSearchModelIDs,
-		modelEnums:        hints.ModelEnums,
-		thinkingGroups:    hints.ThinkingGroups,
-		thinkingWebSearch: hints.ThinkingWebSearch,
+		ModelIDs:                hints.ModelIDs,
+		discoveredModels:        hints.DiscoveredModels,
+		imageGenerationModelIDs: hints.ImageGenerationModelIDs,
+		WebSearchModelIDs:       hints.WebSearchModelIDs,
+		modelEnums:              hints.ModelEnums,
+		thinkingGroups:          hints.ThinkingGroups,
+		thinkingWebSearch:       hints.ThinkingWebSearch,
 	}, status
 }
 
@@ -737,6 +756,7 @@ func parseAntigravityModelCapabilityHints(body []byte) (antigravityModelCapabili
 	}
 	return antigravityModelCapabilityHints{
 		ModelIDs:          hints.ModelIDs,
+		discoveredModels:  hints.DiscoveredModels,
 		WebSearchModelIDs: hints.WebSearchModelIDs,
 	}, true
 }
@@ -797,14 +817,116 @@ func filterAntigravityModels(models []*ModelInfo, hints antigravityModelCapabili
 	}
 
 	filtered := make([]*ModelInfo, 0, len(models))
+	includedIDs := make(map[string]struct{}, len(models))
+	includedGroups := make(map[string]struct{})
 	for _, model := range models {
-		if model != nil {
-			if _, ok := hints.ModelIDs[normalizeAntigravityFetchedModelID(model.ID)]; ok {
-				filtered = append(filtered, model)
+		if model == nil {
+			continue
+		}
+		normID := normalizeAntigravityFetchedModelID(model.ID)
+		if _, ok := hints.ModelIDs[normID]; ok {
+			filtered = append(filtered, model)
+			includedIDs[normID] = struct{}{}
+			if d, okDisc := hints.discoveredModels[normID]; okDisc && d.GroupID != "" {
+				includedGroups[d.GroupID] = struct{}{}
 			}
 		}
 	}
+	if len(hints.discoveredModels) == 0 {
+		return filtered
+	}
+
+	keys := make([]string, 0, len(hints.discoveredModels))
+	for normID := range hints.discoveredModels {
+		keys = append(keys, normID)
+	}
+	slices.Sort(keys)
+	for _, normID := range keys {
+		if _, exists := includedIDs[normID]; exists {
+			continue
+		}
+		d := hints.discoveredModels[normID]
+		if d.GroupID != "" {
+			if _, covered := includedGroups[d.GroupID]; covered || !d.IsGroupCanonical {
+				continue
+			}
+		}
+		synthesized := synthesizeAntigravityModelInfo(d)
+		if synthesized == nil {
+			continue
+		}
+		filtered = append(filtered, synthesized)
+		includedIDs[normID] = struct{}{}
+		if d.GroupID != "" {
+			includedGroups[d.GroupID] = struct{}{}
+		}
+	}
 	return filtered
+}
+
+func synthesizeAntigravityModelInfo(d sdkauth.AntigravityDiscoveredModel) *ModelInfo {
+	id := strings.TrimSpace(d.ID)
+	if id == "" {
+		return nil
+	}
+	displayName := strings.TrimSpace(d.DisplayName)
+	if d.GroupID != "" && strings.TrimSpace(d.GroupDisplayName) != "" {
+		displayName = strings.TrimSpace(d.GroupDisplayName)
+	}
+	if displayName == "" {
+		displayName = id
+	}
+	inputModalities := []string{"text"}
+	if d.SupportsImages {
+		inputModalities = append(inputModalities, "image")
+	}
+	if d.SupportsVideo {
+		inputModalities = append(inputModalities, "audio", "video")
+	}
+	outputModalities := []string{"text"}
+	if d.ImageGeneration {
+		outputModalities = append(outputModalities, "image")
+	}
+	var thinkingSupport *registry.ThinkingSupport
+	if len(d.ThinkingLevels) > 0 {
+		if strings.HasPrefix(strings.ToLower(id), "claude-") {
+			thinkingSupport = &registry.ThinkingSupport{
+				Min:            1024,
+				Max:            64000,
+				ZeroAllowed:    true,
+				DynamicAllowed: true,
+				Levels:         slices.Clone(d.ThinkingLevels),
+			}
+		} else {
+			thinkingSupport = &registry.ThinkingSupport{
+				Min:            1,
+				Max:            65535,
+				DynamicAllowed: true,
+				Levels:         slices.Clone(d.ThinkingLevels),
+			}
+		}
+	} else if d.SupportsThinking {
+		thinkingSupport = &registry.ThinkingSupport{
+			Min:            1,
+			Max:            65535,
+			ZeroAllowed:    true,
+			DynamicAllowed: true,
+		}
+	}
+	return &ModelInfo{
+		ID:                        id,
+		Object:                    "model",
+		OwnedBy:                   "antigravity",
+		Type:                      "antigravity",
+		DisplayName:               displayName,
+		Name:                      id,
+		Description:               displayName,
+		ContextLength:             d.MaxTokens,
+		MaxCompletionTokens:       d.MaxOutputTokens,
+		SupportedInputModalities:  inputModalities,
+		SupportedOutputModalities: outputModalities,
+		Thinking:                  thinkingSupport,
+	}
 }
 
 func (s *Service) antigravityModelsForHints(auth *coreauth.Auth, hints antigravityModelCapabilityHints) []*ModelInfo {
