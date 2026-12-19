@@ -54,6 +54,7 @@ type antigravityCapabilityCacheEntry struct {
 	pendingEnums             map[string]string
 	pendingGroups            map[string]map[string]int
 	pendingThinkingWebSearch map[string]bool
+	pendingImageGeneration   map[string]bool
 	pendingEnumGrant         [sha256.Size]byte
 	checkSeededEnums         bool
 	pending                  bool
@@ -241,10 +242,11 @@ type antigravityModelCapabilityHints struct {
 	WebSearchModelIDs map[string]struct{}
 	// Nil means unknown; an empty non-nil set is an authoritative empty catalog.
 	ModelIDs          map[string]struct{}
-	discoveredModels  map[string]sdkauth.AntigravityDiscoveredModel
-	modelEnums        map[string]string
-	thinkingGroups    map[string]map[string]int
-	thinkingWebSearch map[string]bool
+	discoveredModels        map[string]sdkauth.AntigravityDiscoveredModel
+	imageGenerationModelIDs map[string]bool
+	modelEnums              map[string]string
+	thinkingGroups          map[string]map[string]int
+	thinkingWebSearch       map[string]bool
 	revision          uint64
 	updatedAt         time.Time
 	expiresAt         time.Time
@@ -630,11 +632,13 @@ func (s *Service) fetchAntigravityModelCapabilityHints(ctx context.Context, auth
 			current.pendingEnums = hints.modelEnums
 			current.pendingGroups = hints.thinkingGroups
 			current.pendingThinkingWebSearch = hints.thinkingWebSearch
+			current.pendingImageGeneration = hints.imageGenerationModelIDs
 			current.pendingEnumGrant = antigravityModelEnumGrant(probeAuth)
 			current.checkSeededEnums = false
 			hints.modelEnums = nil
 			hints.thinkingGroups = nil
 			hints.thinkingWebSearch = nil
+			hints.imageGenerationModelIDs = nil
 			current.hints, current.expiresAt, current.lastUsed = hints.clone(), expiresAt, now
 			antigravityCapabilityCache[cacheKey] = current
 			delete(antigravityAuthFailureCache, flightKey)
@@ -705,12 +709,13 @@ func (s *Service) probeAntigravityModelCapabilityHints(ctx context.Context, auth
 		UserAgent:   userAgent,
 	})
 	return antigravityModelCapabilityHints{
-		ModelIDs:          hints.ModelIDs,
-		discoveredModels:  hints.DiscoveredModels,
-		WebSearchModelIDs: hints.WebSearchModelIDs,
-		modelEnums:        hints.ModelEnums,
-		thinkingGroups:    hints.ThinkingGroups,
-		thinkingWebSearch: hints.ThinkingWebSearch,
+		ModelIDs:                hints.ModelIDs,
+		discoveredModels:        hints.DiscoveredModels,
+		imageGenerationModelIDs: hints.ImageGenerationModelIDs,
+		WebSearchModelIDs:       hints.WebSearchModelIDs,
+		modelEnums:              hints.ModelEnums,
+		thinkingGroups:          hints.ThinkingGroups,
+		thinkingWebSearch:       hints.ThinkingWebSearch,
 	}, status
 }
 

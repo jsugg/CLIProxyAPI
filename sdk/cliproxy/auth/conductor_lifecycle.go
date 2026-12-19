@@ -534,6 +534,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 			authAttributeString(existing, "base_url") != authAttributeString(auth, "base_url") ||
 			authAttributeString(existing, "api_key") != authAttributeString(auth, "api_key") ||
 			authMetadataString(existing, "account_id") != authMetadataString(auth, "account_id") ||
+			CodexEffectiveAccountID(existing) != CodexEffectiveAccountID(auth) ||
 			authRefreshToken(existing) != authRefreshToken(auth):
 			auth.DiscoveredCatalog = nil
 		case auth.DiscoveredCatalog == nil || auth.Generation < existing.Generation || isFileSnapshot:

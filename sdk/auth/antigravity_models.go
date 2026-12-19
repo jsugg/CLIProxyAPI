@@ -69,6 +69,8 @@ type AntigravityModelCapabilityHints struct {
 	ModelIDs map[string]struct{}
 	// DiscoveredModels holds normalized live model metadata keyed by normalized ID.
 	DiscoveredModels map[string]AntigravityDiscoveredModel
+	// ImageGenerationModelIDs records upstream model IDs listed in imageGenerationModelIds.
+	ImageGenerationModelIDs map[string]bool
 	// ModelEnums maps upstream model IDs to their advertised model enum strings.
 	ModelEnums map[string]string
 	// ThinkingGroups maps catalog group IDs and declared variant suffixes to output token limits.
@@ -95,15 +97,16 @@ func (h AntigravityModelCapabilityHints) Clone() AntigravityModelCapabilityHints
 		}
 	}
 	return AntigravityModelCapabilityHints{
-		WebSearchModelIDs: maps.Clone(h.WebSearchModelIDs),
-		ModelIDs:          maps.Clone(h.ModelIDs),
-		DiscoveredModels:  discovered,
-		ModelEnums:        maps.Clone(h.ModelEnums),
-		ThinkingGroups:    groups,
-		ThinkingWebSearch: maps.Clone(h.ThinkingWebSearch),
-		UpdatedAt:         h.UpdatedAt,
-		ExpiresAt:         h.ExpiresAt,
-		RouteFingerprint:  h.RouteFingerprint,
+		WebSearchModelIDs:       maps.Clone(h.WebSearchModelIDs),
+		ModelIDs:                maps.Clone(h.ModelIDs),
+		DiscoveredModels:        discovered,
+		ImageGenerationModelIDs: maps.Clone(h.ImageGenerationModelIDs),
+		ModelEnums:              maps.Clone(h.ModelEnums),
+		ThinkingGroups:          groups,
+		ThinkingWebSearch:       maps.Clone(h.ThinkingWebSearch),
+		UpdatedAt:               h.UpdatedAt,
+		ExpiresAt:               h.ExpiresAt,
+		RouteFingerprint:        h.RouteFingerprint,
 	}
 }
 
@@ -333,15 +336,36 @@ func ParseAntigravityModelCapabilityHints(body []byte) (AntigravityModelCapabili
 		thinkingGroups = parseAntigravityThinkingGroups(top.Get("groupedModels"), modelMap)
 		discoveredModels = parseAntigravityDiscoveredModels(top, modelMap)
 	}
+	imageGenModels := parseAntigravityImageGenerationModelIDs(top.Get("imageGenerationModelIds"))
 
 	return AntigravityModelCapabilityHints{
-		WebSearchModelIDs: webSearchModels,
-		ModelIDs:          modelIDs,
-		DiscoveredModels:  discoveredModels,
-		ModelEnums:        modelEnums,
-		ThinkingGroups:    thinkingGroups,
-		ThinkingWebSearch: antigravityThinkingWebSearch(thinkingGroups, webSearchItems),
+		WebSearchModelIDs:       webSearchModels,
+		ModelIDs:                modelIDs,
+		DiscoveredModels:        discoveredModels,
+		ImageGenerationModelIDs: imageGenModels,
+		ModelEnums:              modelEnums,
+		ThinkingGroups:          thinkingGroups,
+		ThinkingWebSearch:       antigravityThinkingWebSearch(thinkingGroups, webSearchItems),
 	}, true
+}
+
+func parseAntigravityImageGenerationModelIDs(raw ojson.Result) map[string]bool {
+	if !raw.IsArray() {
+		return nil
+	}
+	var out map[string]bool
+	for _, item := range raw.Array() {
+		if item.Type != ojson.String {
+			continue
+		}
+		if norm := NormalizeAntigravityModelID(item.Str); norm != "" {
+			if out == nil {
+				out = make(map[string]bool)
+			}
+			out[norm] = true
+		}
+	}
+	return out
 }
 
 func antigravityThinkingLevelRank(level string) int {
@@ -441,7 +465,10 @@ func parseAntigravityDiscoveredModels(top ojson.Result, modelMap map[string]ojso
 					return true
 				}
 				normMember := NormalizeAntigravityModelID(memberID)
-				if normMember == "" {
+				if normMember == "" || member.Get("isInternal").Bool() || isAntigravityInternalModelID(normMember) {
+					return true
+				}
+				if _, isDeprecated := deprecated[normMember]; isDeprecated {
 					return true
 				}
 				levels = append(levels, strings.Clone(level))

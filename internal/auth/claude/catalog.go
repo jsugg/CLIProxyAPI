@@ -26,6 +26,11 @@ const (
 	maxClaudeCatalogModels      = 1024
 )
 
+// IsOAuthToken reports whether token uses Anthropic's OAuth/setup-token prefix.
+func IsOAuthToken(token string) bool {
+	return strings.Contains(token, "sk-ant-oat")
+}
+
 // HTTPError records a non-2xx upstream status code without exposing response bodies or secrets.
 type HTTPError struct {
 	Code int
@@ -315,6 +320,7 @@ func buildClaudeThinkingSupport(caps *ClaudeCapabilities, maxTokens int) *regist
 		if types.Disabled != nil && types.Disabled.Supported {
 			ts.ZeroAllowed = true
 		} else if types.BetweenTools != nil && types.BetweenTools.Supported {
+			ts.ZeroAllowed = true
 			ts.DisableType = "between_tools"
 		}
 		if types.Enabled != nil && types.Enabled.Supported {

@@ -1585,6 +1585,64 @@ func TestAntigravityExecute_CaseInsensitiveGeminiRouteToStreamHelper(t *testing.
 	}
 }
 
+func TestAntigravityNanoBanana3UsesImageGenEnvelopeAndStreamEndpoint(t *testing.T) {
+	ctx := context.Background()
+	auth := &cliproxyauth.Auth{
+		ID:       "auth-nano-banana-3",
+		Provider: "antigravity",
+		Metadata: map[string]any{
+			"access_token": "token",
+			"expired":      time.Now().Add(2 * time.Hour).Format(time.RFC3339),
+			"project_id":   "project-1",
+		},
+	}
+	okStore := cliproxyauth.StoreAntigravityModelCatalogWithImageGen(
+		ctx,
+		auth,
+		map[string]string{"gemini-nano-banana-3": "MODEL_PLACEHOLDER_M470"},
+		nil,
+		nil,
+		map[string]bool{"gemini-nano-banana-3": true},
+	)
+	if !okStore {
+		t.Fatal("StoreAntigravityModelCatalogWithImageGen returned false")
+	}
+
+	var capturedPath string
+	var capturedBody []byte
+	rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		capturedPath = req.URL.Path
+		capturedBody, _ = io.ReadAll(req.Body)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader("data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}}\n\n")),
+		}, nil
+	})
+	execCtx := context.WithValue(ctx, "cliproxy.roundtripper", rt)
+	executor := &AntigravityExecutor{cfg: &config.Config{}}
+	req := cliproxyexecutor.Request{
+		Model:   "gemini-nano-banana-3",
+		Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"draw a banana"}]}]}`),
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatGemini,
+		ResponseFormat: sdktranslator.FormatGemini,
+	}
+	if _, err := executor.Execute(execCtx, auth, req, opts); err != nil {
+		t.Fatalf("Execute(gemini-nano-banana-3) error: %v", err)
+	}
+	if !strings.Contains(capturedPath, "streamGenerateContent") {
+		t.Fatalf("path = %q, want streamGenerateContent", capturedPath)
+	}
+	if got := ojson.GetBytes(capturedBody, "requestType").String(); got != "image_gen" {
+		t.Fatalf("requestType = %q, want image_gen (body=%s)", got, string(capturedBody))
+	}
+	if got := ojson.GetBytes(capturedBody, "requestId").String(); !strings.HasPrefix(got, "image_gen/") {
+		t.Fatalf("requestId = %q, want image_gen/ prefix", got)
+	}
+}
+
 func TestAntigravitySessionIDDistributionIncludesPositiveAndNegative(t *testing.T) {
 	t.Parallel()
 

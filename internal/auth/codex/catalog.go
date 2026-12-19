@@ -209,17 +209,24 @@ func buildCodexModelInfo(slug string, entry codexModelEntry) *registry.ModelInfo
 	} else if entry.MaxContextWindow > 0 && info.ContextLength == 0 {
 		info.ContextLength = entry.MaxContextWindow
 	}
+	if entry.MaxContextWindow > 0 {
+		info.MaxContextLength = entry.MaxContextWindow
+	} else if entry.ContextWindow > 0 {
+		info.MaxContextLength = entry.ContextWindow
+	}
 	if info.MaxCompletionTokens <= 0 {
 		info.MaxCompletionTokens = defaultCodexMaxOutputTokens
 	}
 	if modalities := normalizeCodexModalities(entry.InputModalities); len(modalities) > 0 {
 		info.SupportedInputModalities = modalities
+		info.ExplicitInputModalities = true
 	}
 	if levels := extractCodexReasoningLevels(entry.SupportedReasoningLevels); len(levels) > 0 {
 		if info.Thinking == nil {
 			info.Thinking = &registry.ThinkingSupport{}
 		}
 		info.Thinking.Levels = levels
+		info.ExplicitThinking = true
 	}
 	return info
 }

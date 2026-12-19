@@ -842,4 +842,46 @@ func TestParseAntigravityDiscoveredModelsAndPersistence(t *testing.T) {
 	if got, ok := parsed.DiscoveredModels["gemini-helium-xhigh"]; !ok || !got.IsGroupCanonical || got.GroupDisplayName != "Gemini Helium" || len(got.ThinkingLevels) != 4 {
 		t.Fatalf("persisted round-trip lost gemini-helium-xhigh: ok=%v %+v", ok, got)
 	}
+	if !hints.ImageGenerationModelIDs["gemini-nano-banana-3"] {
+		t.Fatalf("expected gemini-nano-banana-3 in ImageGenerationModelIDs: %+v", hints.ImageGenerationModelIDs)
+	}
+}
+
+func TestParseAntigravityGroupedModelSkipsDeprecatedOrInternalHighestVariant(t *testing.T) {
+	body := []byte(`{
+		"models": {
+			"gemini-helium-low": {"displayName": "Gemini Helium (Low)", "maxTokens": 1048576, "maxOutputTokens": 262144, "supportsThinking": true, "recommended": true},
+			"gemini-helium-high": {"displayName": "Gemini Helium (High)", "maxTokens": 1048576, "maxOutputTokens": 262144, "supportsThinking": true, "recommended": true},
+			"gemini-helium-xhigh": {"displayName": "Gemini Helium (XHigh)", "maxTokens": 1048576, "maxOutputTokens": 262144, "supportsThinking": true, "recommended": true}
+		},
+		"groupedModels": {
+			"gemini-helium": {
+				"displayName": "Gemini Helium",
+				"supportedThinkingLevels": [
+					{"thinkingSuffix": "low", "thinkingDisplayName": "Low"},
+					{"thinkingSuffix": "high", "thinkingDisplayName": "High"},
+					{"thinkingSuffix": "xhigh", "thinkingDisplayName": "Extra High"}
+				]
+			}
+		},
+		"deprecatedModelIds": {"gemini-helium-xhigh": {"newModelId": "gemini-helium-high"}}
+	}`)
+
+	hints, ok := ParseAntigravityModelCapabilityHints(body)
+	if !ok {
+		t.Fatal("ParseAntigravityModelCapabilityHints returned ok=false")
+	}
+	if _, found := hints.DiscoveredModels["gemini-helium-xhigh"]; found {
+		t.Fatal("deprecated gemini-helium-xhigh should be excluded")
+	}
+	high, found := hints.DiscoveredModels["gemini-helium-high"]
+	if !found {
+		t.Fatalf("missing surviving gemini-helium-high: %+v", hints.DiscoveredModels)
+	}
+	if !high.IsGroupCanonical {
+		t.Fatalf("surviving highest variant gemini-helium-high should be canonical: %+v", high)
+	}
+	if len(high.ThinkingLevels) != 2 || high.ThinkingLevels[0] != "low" || high.ThinkingLevels[1] != "high" {
+		t.Fatalf("expected thinking levels [low high], got %v", high.ThinkingLevels)
+	}
 }

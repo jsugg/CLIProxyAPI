@@ -33,6 +33,7 @@ type antigravityModelEnumSnapshot struct {
 	Models            map[string]string         `json:"models"`
 	ThinkingGroups    map[string]map[string]int `json:"thinkingGroups,omitempty"`
 	ThinkingWebSearch map[string]bool           `json:"thinkingWebSearch,omitempty"`
+	ImageGeneration   map[string]bool           `json:"imageGeneration,omitempty"`
 }
 
 var antigravityModelEnums = cache.NewBoundedLRU[string, *atomic.Pointer[antigravityModelEnumSnapshot]](1024, nil)
@@ -77,6 +78,11 @@ func (m *Manager) StoreAntigravityModelEnums(ctx context.Context, auth *Auth, mo
 
 // StoreAntigravityModelCatalog publishes enums and thinking groups for the same managed registration.
 func (m *Manager) StoreAntigravityModelCatalog(ctx context.Context, auth *Auth, models map[string]string, groups map[string]map[string]int, webSearch map[string]bool) bool {
+	return m.StoreAntigravityModelCatalogWithImageGen(ctx, auth, models, groups, webSearch, nil)
+}
+
+// StoreAntigravityModelCatalogWithImageGen publishes enums, thinking groups, and image-generation model IDs for the same managed registration.
+func (m *Manager) StoreAntigravityModelCatalogWithImageGen(ctx context.Context, auth *Auth, models map[string]string, groups map[string]map[string]int, webSearch map[string]bool, imageGen map[string]bool) bool {
 	if !validAntigravityModelEnumAuth(auth) || home.Current() != nil || auth.Attributes[AntigravityModelEnumHomeScopeAttribute] != "" {
 		return false
 	}
@@ -90,19 +96,24 @@ func (m *Manager) StoreAntigravityModelCatalog(ctx context.Context, auth *Auth, 
 		antigravityLocalModelEnumScope(current) != antigravityLocalModelEnumScope(auth) {
 		return false
 	}
-	return StoreAntigravityModelCatalog(ctx, current, models, groups, webSearch)
+	return StoreAntigravityModelCatalogWithImageGen(ctx, current, models, groups, webSearch, imageGen)
 }
 
 // StoreAntigravityModelEnums replaces the local snapshot after a successful
 // catalog probe. A nil map only renews an existing matching KV snapshot. A
 // non-nil map is immutable after publication. False indicates a write failure.
 func StoreAntigravityModelEnums(ctx context.Context, auth *Auth, models map[string]string) bool {
-	return StoreAntigravityModelCatalog(ctx, auth, models, nil, nil)
+	return StoreAntigravityModelCatalogWithImageGen(ctx, auth, models, nil, nil, nil)
 }
 
 // StoreAntigravityModelCatalog stores immutable enums and grouped capabilities as one local snapshot.
 // A nil enum map only renews an existing matching snapshot.
 func StoreAntigravityModelCatalog(ctx context.Context, auth *Auth, models map[string]string, groups map[string]map[string]int, webSearch map[string]bool) bool {
+	return StoreAntigravityModelCatalogWithImageGen(ctx, auth, models, groups, webSearch, nil)
+}
+
+// StoreAntigravityModelCatalogWithImageGen stores immutable enums, grouped capabilities, and image-generation IDs as one local snapshot.
+func StoreAntigravityModelCatalogWithImageGen(ctx context.Context, auth *Auth, models map[string]string, groups map[string]map[string]int, webSearch map[string]bool, imageGen map[string]bool) bool {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -134,6 +145,9 @@ func StoreAntigravityModelCatalog(ctx context.Context, auth *Auth, models map[st
 				doc.Set("thinkingWebSearch", webSearch)
 			}
 		}
+		if len(imageGen) > 0 {
+			doc.Set("imageGeneration", imageGen)
+		}
 		written, errSet := client.KVSet(ctx, key, doc.Bytes(), kvstore.KVSetOptions{PX: antigravityModelEnumTTL})
 		return written && errSet == nil
 	}
@@ -141,7 +155,7 @@ func StoreAntigravityModelCatalog(ctx context.Context, auth *Auth, models map[st
 		entry := antigravityModelEnums.GetOrAdd(key, func() *atomic.Pointer[antigravityModelEnumSnapshot] {
 			return new(atomic.Pointer[antigravityModelEnumSnapshot])
 		})
-		entry.Store(&antigravityModelEnumSnapshot{Scope: scope, Registration: auth.antigravityEnumRegistration, Models: models, ThinkingGroups: groups, ThinkingWebSearch: webSearch})
+		entry.Store(&antigravityModelEnumSnapshot{Scope: scope, Registration: auth.antigravityEnumRegistration, Models: models, ThinkingGroups: groups, ThinkingWebSearch: webSearch, ImageGeneration: imageGen})
 	}
 	return true
 }
@@ -176,6 +190,7 @@ type AntigravityModelSelection struct {
 	Enum            string
 	MaxOutputTokens int
 	WebSearch       bool
+	ImageGeneration bool
 	NamedLevel      string
 }
 
@@ -251,6 +266,11 @@ func selectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 				selection.WebSearch = snapshot.Get("thinkingWebSearch").Get(ojson.Escape(selection.ID)).Type == ojson.True
 			}
 		}
+		if imgGen := snapshot.Get("imageGeneration"); imgGen.IsObject() {
+			normSel := strings.ToLower(strings.TrimSpace(selection.ID))
+			selection.ImageGeneration = imgGen.Get(ojson.Escape(selection.ID)).Type == ojson.True ||
+				(normSel != "" && imgGen.Get(ojson.Escape(normSel)).Type == ojson.True)
+		}
 	} else if homeScope == "" {
 		if entry, found := antigravityModelEnums.Get(key); found {
 			if snapshot := entry.Load(); snapshot.matches(scope, registration) {
@@ -272,6 +292,10 @@ func selectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 					if selection.MaxOutputTokens > 0 {
 						selection.WebSearch = snapshot.ThinkingWebSearch[selection.ID]
 					}
+				}
+				if len(snapshot.ImageGeneration) > 0 {
+					normSel := strings.ToLower(strings.TrimSpace(selection.ID))
+					selection.ImageGeneration = snapshot.ImageGeneration[selection.ID] || (normSel != "" && snapshot.ImageGeneration[normSel])
 				}
 			}
 		}

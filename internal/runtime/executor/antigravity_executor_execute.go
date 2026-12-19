@@ -49,7 +49,8 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 
 	lowerModel := strings.ToLower(baseModel)
 	isClaude := strings.Contains(lowerModel, "claude")
-	if isClaude || strings.Contains(lowerModel, "gemini-3-pro") || strings.Contains(lowerModel, "gemini-3.1-flash-image") {
+	isImageGen := strings.Contains(lowerModel, "gemini-3.1-flash-image") || cliproxyauth.SelectAntigravityModel(ctx, auth, baseModel, "", e.cfg).ImageGeneration
+	if isClaude || strings.Contains(lowerModel, "gemini-3-pro") || isImageGen {
 		return e.executeClaudeNonStream(ctx, auth, req, opts)
 	}
 

@@ -535,8 +535,14 @@ func intersectStringSlices(a, b []string) []string {
 }
 
 func applyCodexClientMaxContextLengthOverride(entry map[string]any, model map[string]any) {
-	if maxContextLength := intModelValue(model, "max_context_length"); maxContextLength > 0 {
-		entry["context_window"] = maxContextLength
+	contextLength := intModelValue(model, "context_length")
+	maxContextLength := intModelValue(model, "max_context_length")
+	if maxContextLength > 0 {
+		if contextLength > 0 && contextLength < maxContextLength {
+			entry["context_window"] = contextLength
+		} else {
+			entry["context_window"] = maxContextLength
+		}
 		entry["max_context_window"] = maxContextLength
 	}
 }
@@ -695,7 +701,8 @@ func applyCodexClientModelMetadata(entry map[string]any, id string, model map[st
 	}
 	applyCodexClientThinkingMetadata(entry, thinkingSupport, clientVersion)
 
-	if maxContextWindow := intModelValue(model, "max_context_length"); maxContextWindow > 0 {
+	maxContextWindow := intModelValue(model, "max_context_length")
+	if maxContextWindow > 0 && contextWindow <= 0 {
 		contextWindow = maxContextWindow
 	}
 
@@ -719,7 +726,11 @@ func applyCodexClientModelMetadata(entry map[string]any, id string, model map[st
 
 	if contextWindow > 0 {
 		entry["context_window"] = contextWindow
-		entry["max_context_window"] = contextWindow
+		if maxContextWindow > contextWindow {
+			entry["max_context_window"] = maxContextWindow
+		} else {
+			entry["max_context_window"] = contextWindow
+		}
 	}
 
 	if plans, ok := model["available_in_plans"]; ok {

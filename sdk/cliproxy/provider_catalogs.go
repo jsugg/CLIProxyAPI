@@ -267,6 +267,30 @@ func (r *providerCatalogRefresher) reconcile(ctx context.Context, now time.Time)
 	}
 }
 
+func resolveClaudeDiscoveryCredential(auth *coreauth.Auth) (token string, useOAuth bool, fromAPIKeyAttr bool) {
+	if auth == nil {
+		return "", false, false
+	}
+	if auth.Attributes != nil {
+		if apiKey := strings.TrimSpace(auth.Attributes["api_key"]); apiKey != "" {
+			token = apiKey
+			fromAPIKeyAttr = true
+		}
+	}
+	if token == "" && auth.Metadata != nil {
+		if accessToken, ok := auth.Metadata["access_token"].(string); ok {
+			token = strings.TrimSpace(accessToken)
+		}
+	}
+	if claudeauth.IsOAuthToken(token) {
+		return token, true, fromAPIKeyAttr
+	}
+	if auth.AuthKind() == coreauth.AuthKindAPIKey || fromAPIKeyAttr {
+		return token, false, fromAPIKeyAttr
+	}
+	return token, true, false
+}
+
 func (r *providerCatalogRefresher) eligibleForDiscovery(auth *coreauth.Auth, id providerCatalogIdentity, now time.Time) bool {
 	if auth == nil || auth.Disabled || auth.Status == coreauth.StatusDisabled || auth.RequiresSignIn {
 		return false
@@ -292,9 +316,15 @@ func (r *providerCatalogRefresher) eligibleForDiscovery(auth *coreauth.Auth, id 
 			if entry := resolveConfigClaudeKeyForConfig(cfg, auth); entry != nil && len(entry.Models) > 0 {
 				return false
 			}
-			return id.apiKey != ""
 		}
-		return id.token != "" && auth.HasValidAccessToken(now)
+		token, _, fromAPIKeyAttr := resolveClaudeDiscoveryCredential(auth)
+		if token == "" {
+			return false
+		}
+		if fromAPIKeyAttr {
+			return true
+		}
+		return auth.HasValidAccessToken(now)
 	default:
 		return false
 	}
@@ -369,6 +399,10 @@ func (r *providerCatalogRefresher) fetch(job *providerCatalogJob) error {
 }
 
 func (s *Service) fetchLiveProviderModels(ctx context.Context, auth *coreauth.Auth) ([]*registry.ModelInfo, error) {
+	return s.fetchLiveProviderModelsWithBase(ctx, auth, "")
+}
+
+func (s *Service) fetchLiveProviderModelsWithBase(ctx context.Context, auth *coreauth.Auth, overrideBaseURL string) ([]*registry.ModelInfo, error) {
 	if auth == nil {
 		return nil, errors.New("missing auth")
 	}
@@ -378,28 +412,30 @@ func (s *Service) fetchLiveProviderModels(ctx context.Context, auth *coreauth.Au
 
 	switch strings.ToLower(strings.TrimSpace(auth.Provider)) {
 	case "codex":
+		baseURL := strings.TrimSpace(overrideBaseURL)
+		if baseURL == "" {
+			baseURL = codexauth.DefaultModelsBaseURL
+		}
 		token, _ := auth.Metadata["access_token"].(string)
 		accountID := coreauth.CodexEffectiveAccountID(auth)
 		client := helps.NewProxyAwareHTTPClient(fetchCtx, cfg, auth, 0)
-		return codexauth.FetchModels(fetchCtx, client, codexauth.DefaultModelsBaseURL, token, accountID, codexauth.DefaultModelsClientVersion, auth.Attributes)
+		return codexauth.FetchModels(fetchCtx, client, baseURL, token, accountID, codexauth.DefaultModelsClientVersion, auth.Attributes)
 	case "claude":
-		isAPIKey := strings.EqualFold(strings.TrimSpace(auth.AuthKind()), "apikey")
-		baseURL := claudeauth.DefaultModelsBaseURL
-		if auth.Attributes != nil && strings.TrimSpace(auth.Attributes["base_url"]) != "" {
-			baseURL = strings.TrimSpace(auth.Attributes["base_url"])
-		}
-		var token string
-		var client *http.Client
-		if isAPIKey {
-			if auth.Attributes != nil {
-				token = strings.TrimSpace(auth.Attributes["api_key"])
+		baseURL := strings.TrimSpace(overrideBaseURL)
+		if baseURL == "" {
+			baseURL = claudeauth.DefaultModelsBaseURL
+			if auth.Attributes != nil && strings.TrimSpace(auth.Attributes["base_url"]) != "" {
+				baseURL = strings.TrimSpace(auth.Attributes["base_url"])
 			}
-			client = helps.NewProxyAwareHTTPClient(fetchCtx, cfg, auth, 0)
-		} else {
-			token, _ = auth.Metadata["access_token"].(string)
-			client = helps.NewUtlsHTTPClient(fetchCtx, cfg, auth, 0)
 		}
-		return claudeauth.FetchModels(fetchCtx, client, baseURL, token, isAPIKey)
+		token, useOAuth, _ := resolveClaudeDiscoveryCredential(auth)
+		var client *http.Client
+		if useOAuth {
+			client = helps.NewUtlsHTTPClient(fetchCtx, cfg, auth, 0)
+		} else {
+			client = helps.NewProxyAwareHTTPClient(fetchCtx, cfg, auth, 0)
+		}
+		return claudeauth.FetchModels(fetchCtx, client, baseURL, token, !useOAuth)
 	default:
 		return nil, errors.New("unsupported provider for live model discovery")
 	}

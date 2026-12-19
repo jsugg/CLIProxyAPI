@@ -3,6 +3,8 @@ package cliproxy
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -146,5 +148,46 @@ func TestClaudeConfigAllowlistTakesPrecedenceOverLiveCatalog(t *testing.T) {
 	}
 	if GlobalModelRegistry().ClientSupportsModel(auth.ID, "claude-opus-6") {
 		t.Fatal("discovered model should not override explicit config models allowlist")
+	}
+}
+
+func TestClaudeSetupTokenDiscoveryUsesBearerOAuthAuth(t *testing.T) {
+	var gotAuth, gotAPIKey, gotBeta string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotAPIKey = r.Header.Get("x-api-key")
+		gotBeta = r.Header.Get("anthropic-beta")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"claude-opus-6","display_name":"Claude Opus 6"}],"has_more":false}`))
+	}))
+	defer server.Close()
+
+	setupToken := "sk-ant-oat01-setup-token-value"
+	auth := &coreauth.Auth{
+		ID:       "claude-setup-token",
+		Provider: "claude",
+		Attributes: map[string]string{
+			"auth_kind": "apikey",
+			"api_key":   setupToken,
+		},
+	}
+
+	m := coreauth.NewManager(nil, nil, nil)
+	s := &Service{cfg: &config.Config{}, coreManager: m}
+	r := &providerCatalogRefresher{service: s}
+	id := providerCatalogIdentityFor(auth)
+	if !r.eligibleForDiscovery(auth, id, time.Now()) {
+		t.Fatal("expected Claude setup-token in api_key attribute to be eligible for discovery")
+	}
+
+	models, err := s.fetchLiveProviderModelsWithBase(t.Context(), auth, server.URL)
+	if err != nil {
+		t.Fatalf("fetchLiveProviderModelsWithBase failed: %v", err)
+	}
+	if len(models) != 1 || models[0].ID != "claude-opus-6" {
+		t.Fatalf("unexpected models: %+v", models)
+	}
+	if gotAuth != "Bearer "+setupToken || gotBeta != "oauth-2025-04-20" || gotAPIKey != "" {
+		t.Fatalf("setup-token sent wrong headers: auth=%q beta=%q x-api-key=%q", gotAuth, gotBeta, gotAPIKey)
 	}
 }

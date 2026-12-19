@@ -8,7 +8,10 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/thinking/provider/claude"
 )
 
 func TestParseModelsPageAndCapabilities(t *testing.T) {
@@ -95,8 +98,16 @@ func TestParseModelsPageAndCapabilities(t *testing.T) {
 	}
 
 	sonnet := byID["claude-sonnet-6"]
-	if sonnet == nil || sonnet.Thinking == nil || sonnet.Thinking.DisableType != "between_tools" || sonnet.Thinking.ZeroAllowed || !sonnet.Thinking.DynamicAllowed {
+	if sonnet == nil || sonnet.Thinking == nil || sonnet.Thinking.DisableType != "between_tools" || !sonnet.Thinking.ZeroAllowed || !sonnet.Thinking.DynamicAllowed {
 		t.Fatalf("unexpected claude-sonnet-6 thinking: %+v", sonnet)
+	}
+	disabledBody := []byte(`{"model":"claude-sonnet-6","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`)
+	applied, err := thinking.ApplyThinkingWithModelInfoAndSummary(disabledBody, disabledBody, "claude-sonnet-6", "claude", "claude", "claude", sonnet, thinking.SummaryConfig{})
+	if err != nil {
+		t.Fatalf("ApplyThinkingWithModelInfoAndSummary failed: %v", err)
+	}
+	if gotType := ojson.GetBytesNoCopy(applied, "thinking.type").String(); gotType != "between_tools" {
+		t.Fatalf("explicit disable on between_tools model produced thinking.type=%q (body=%s), want between_tools", gotType, string(applied))
 	}
 
 	haiku := byID["claude-haiku-4-5-20251001"]

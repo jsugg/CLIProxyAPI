@@ -3,6 +3,7 @@ package auth
 import (
 	"maps"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -196,7 +197,11 @@ func (m *Manager) attachResolvedAPIKeyModelInfo(req cliproxyexecutor.Request, au
 
 func attachResolvedExecutionModelInfo(routing *apiKeyModelRoutingSnapshot, req cliproxyexecutor.Request, auth *Auth, routeModel, upstreamModel string, restoreExecutionModel bool) cliproxyexecutor.Request {
 	if restoreExecutionModel {
-		if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
+		if auth == nil {
+			return req
+		}
+		provider := strings.ToLower(strings.TrimSpace(auth.Provider))
+		if provider != "codex" && provider != "claude" {
 			return req
 		}
 		routeModel, upstreamModel = req.Model, req.Model
@@ -212,6 +217,10 @@ func attachResolvedAPIKeyModelInfo(routing *apiKeyModelRoutingSnapshot, req clip
 	metadataKey := resolvedAPIKeyModelInfoMetadataKey
 	if !ok {
 		modelInfo, ok = lookupCodexOAuthModelCapability(auth, upstreamModel)
+		metadataKey = resolvedCodexOAuthModelInfoMetadataKey
+	}
+	if !ok {
+		modelInfo, ok = lookupDiscoveredModelCapability(auth, upstreamModel)
 		metadataKey = resolvedCodexOAuthModelInfoMetadataKey
 	}
 	if !ok {
@@ -263,6 +272,9 @@ func lookupCodexOAuthModelCapability(auth *Auth, upstreamModel string) (*registr
 	if auth == nil || auth.AuthKind() != AuthKindOAuth || !strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
 		return nil, false
 	}
+	if modelInfo, ok := lookupDiscoveredModelCapability(auth, upstreamModel); ok {
+		return modelInfo, true
+	}
 	var models []*registry.ModelInfo
 	switch strings.ToLower(strings.TrimSpace(auth.Attributes["plan_type"])) {
 	case "plus":
@@ -276,6 +288,26 @@ func lookupCodexOAuthModelCapability(auth *Auth, upstreamModel string) (*registr
 	}
 	selected := strings.TrimSpace(thinking.ParseSuffix(strings.TrimSpace(upstreamModel)).ModelName)
 	for _, model := range models {
+		if model != nil && strings.EqualFold(model.ID, selected) {
+			return model, true
+		}
+	}
+	return nil, false
+}
+
+func lookupDiscoveredModelCapability(auth *Auth, upstreamModel string) (*registry.ModelInfo, bool) {
+	if auth == nil {
+		return nil, false
+	}
+	discovered := auth.ActiveDiscoveredCatalog(time.Now())
+	if discovered == nil {
+		return nil, false
+	}
+	selected := strings.TrimSpace(thinking.ParseSuffix(strings.TrimSpace(upstreamModel)).ModelName)
+	if selected == "" {
+		return nil, false
+	}
+	for _, model := range discovered.CloneModels() {
 		if model != nil && strings.EqualFold(model.ID, selected) {
 			return model, true
 		}
