@@ -49,8 +49,7 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 
 	lowerModel := strings.ToLower(baseModel)
 	isClaude := strings.Contains(lowerModel, "claude")
-	isImageGen := strings.Contains(lowerModel, "gemini-3.1-flash-image") || cliproxyauth.SelectAntigravityModel(ctx, auth, baseModel, "", e.cfg).ImageGeneration
-	if isClaude || strings.Contains(lowerModel, "gemini-3-pro") || isImageGen {
+	if isClaude || strings.Contains(lowerModel, "gemini-3-pro") || strings.Contains(lowerModel, "gemini-3.1-flash-image") {
 		return e.executeClaudeNonStream(ctx, auth, req, opts)
 	}
 
@@ -66,6 +65,9 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	}
 	if errPrepare != nil {
 		return resp, errPrepare
+	}
+	if prepared.model.ImageGeneration {
+		return e.finishAntigravityNonStreamAsStream(ctx, auth, req, opts, baseModel, reporter, prepared)
 	}
 	if prepared.auth != auth {
 		auth = prepared.auth
@@ -248,10 +250,6 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 
 	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
 
-	from := opts.SourceFormat
-	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
-	to := sdktranslator.FromString("antigravity")
-
 	prepared, errPrepare := e.prepareAntigravityRequest(ctx, auth, req, opts, baseModel, true, false)
 	if !prepared.cooldownRejected {
 		defer reporter.TrackFailure(ctx, &err)
@@ -259,6 +257,13 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 	if errPrepare != nil {
 		return resp, errPrepare
 	}
+	return e.finishAntigravityNonStreamAsStream(ctx, auth, req, opts, baseModel, reporter, prepared)
+}
+
+func (e *AntigravityExecutor) finishAntigravityNonStreamAsStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, baseModel string, reporter *helps.UsageReporter, prepared antigravityPreparedRequest) (resp cliproxyexecutor.Response, err error) {
+	from := opts.SourceFormat
+	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
+	to := sdktranslator.FromString("antigravity")
 	if prepared.auth != auth {
 		auth = prepared.auth
 		reporter.UpdateAccessTokenFingerprint(auth)

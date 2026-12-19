@@ -333,8 +333,9 @@ func ParseAntigravityModelCapabilityHints(body []byte) (AntigravityModelCapabili
 				modelEnums[strings.Clone(id)] = strings.Clone(value.Str)
 			}
 		}
-		thinkingGroups = parseAntigravityThinkingGroups(top.Get("groupedModels"), modelMap)
-		discoveredModels = parseAntigravityDiscoveredModels(top, modelMap)
+		deprecated := parseAntigravityDeprecatedModelIDs(top.Get("deprecatedModelIds"))
+		thinkingGroups = parseAntigravityThinkingGroups(top.Get("groupedModels"), modelMap, deprecated)
+		discoveredModels = parseAntigravityDiscoveredModels(top, modelMap, deprecated)
 	}
 	imageGenModels := parseAntigravityImageGenerationModelIDs(top.Get("imageGenerationModelIds"))
 
@@ -347,6 +348,19 @@ func ParseAntigravityModelCapabilityHints(body []byte) (AntigravityModelCapabili
 		ThinkingGroups:          thinkingGroups,
 		ThinkingWebSearch:       antigravityThinkingWebSearch(thinkingGroups, webSearchItems),
 	}, true
+}
+
+func parseAntigravityDeprecatedModelIDs(dep ojson.Result) map[string]struct{} {
+	deprecated := make(map[string]struct{})
+	if dep.IsObject() {
+		dep.ForEach(func(key, _ ojson.Result) bool {
+			if norm := NormalizeAntigravityModelID(key.Str); norm != "" {
+				deprecated[norm] = struct{}{}
+			}
+			return true
+		})
+	}
+	return deprecated
 }
 
 func parseAntigravityImageGenerationModelIDs(raw ojson.Result) map[string]bool {
@@ -391,18 +405,9 @@ func isAntigravityInternalModelID(normID string) bool {
 	return strings.HasPrefix(normID, "tab_") || strings.HasPrefix(normID, "chat_") || normID == "gemini-2.5-flash-thinking"
 }
 
-func parseAntigravityDiscoveredModels(top ojson.Result, modelMap map[string]ojson.Result) map[string]AntigravityDiscoveredModel {
+func parseAntigravityDiscoveredModels(top ojson.Result, modelMap map[string]ojson.Result, deprecated map[string]struct{}) map[string]AntigravityDiscoveredModel {
 	if len(modelMap) == 0 {
 		return nil
-	}
-	deprecated := make(map[string]struct{})
-	if dep := top.Get("deprecatedModelIds"); dep.IsObject() {
-		dep.ForEach(func(key, _ ojson.Result) bool {
-			if norm := NormalizeAntigravityModelID(key.Str); norm != "" {
-				deprecated[norm] = struct{}{}
-			}
-			return true
-		})
 	}
 	imageGen := make(map[string]struct{})
 	if img := top.Get("imageGenerationModelIds"); img.IsArray() {
@@ -574,7 +579,7 @@ func antigravityThinkingWebSearch(groups map[string]map[string]int, items []ojso
 	return supported
 }
 
-func parseAntigravityThinkingGroups(groupedModels ojson.Result, models map[string]ojson.Result) map[string]map[string]int {
+func parseAntigravityThinkingGroups(groupedModels ojson.Result, models map[string]ojson.Result, deprecated map[string]struct{}) map[string]map[string]int {
 	if !groupedModels.IsObject() || len(models) == 0 {
 		return nil
 	}
@@ -598,8 +603,16 @@ func parseAntigravityThinkingGroups(groupedModels ojson.Result, models map[strin
 				return true
 			}
 			level := strings.ToLower(suffix.Str)
-			member := models[group+"-"+level]
+			memberID := group + "-" + level
+			member := models[memberID]
 			if !member.IsObject() {
+				return true
+			}
+			normMember := NormalizeAntigravityModelID(memberID)
+			if normMember == "" || member.Get("isInternal").Bool() || isAntigravityInternalModelID(normMember) {
+				return true
+			}
+			if _, isDeprecated := deprecated[normMember]; isDeprecated {
 				return true
 			}
 			// Zero records a declared member that is not eligible as a switch target.
@@ -782,13 +795,23 @@ func ParsePersistedAntigravityCapabilityHints(metadata map[string]any, expectedP
 	}
 	routeFingerprint, _ := rawMap["route_fingerprint"].(string)
 	discoveredModels := parsePersistedAntigravityDiscoveredModels(rawMap["discovered_models"])
+	var imageGenModels map[string]bool
+	for normID, m := range discoveredModels {
+		if m.ImageGeneration {
+			if imageGenModels == nil {
+				imageGenModels = make(map[string]bool)
+			}
+			imageGenModels[normID] = true
+		}
+	}
 	return AntigravityModelCapabilityHints{
-		ModelIDs:          modelIDs,
-		DiscoveredModels:  discoveredModels,
-		WebSearchModelIDs: webSearchModels,
-		UpdatedAt:         parsePersistedAntigravityTime(rawMap["updated_at"]),
-		ExpiresAt:         parsePersistedAntigravityTime(rawMap["expires_at"]),
-		RouteFingerprint:  strings.TrimSpace(routeFingerprint),
+		ModelIDs:                modelIDs,
+		DiscoveredModels:        discoveredModels,
+		ImageGenerationModelIDs: imageGenModels,
+		WebSearchModelIDs:       webSearchModels,
+		UpdatedAt:               parsePersistedAntigravityTime(rawMap["updated_at"]),
+		ExpiresAt:               parsePersistedAntigravityTime(rawMap["expires_at"]),
+		RouteFingerprint:        strings.TrimSpace(routeFingerprint),
 	}, true
 }
 

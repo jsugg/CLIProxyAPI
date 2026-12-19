@@ -300,7 +300,47 @@ func selectAntigravityModel(ctx context.Context, auth *Auth, upstreamModelID, le
 			}
 		}
 	}
+	if !selection.ImageGeneration && homeScope == "" {
+		selection.ImageGeneration = persistedAntigravityImageGeneration(auth, selection.ID)
+	}
 	return selection
+}
+
+func persistedAntigravityImageGeneration(auth *Auth, modelID string) bool {
+	if auth == nil || auth.Metadata == nil {
+		return false
+	}
+	normModel := strings.ToLower(strings.TrimSpace(modelID))
+	if normModel == "" {
+		return false
+	}
+	raw, ok := auth.Metadata["antigravity_capability_hints"].(map[string]any)
+	if !ok || raw == nil {
+		return false
+	}
+	if persistedProject, _ := raw["project_id"].(string); strings.TrimSpace(persistedProject) != authMetadataString(auth, "project_id") {
+		return false
+	}
+	if persistedEndpoint, _ := raw["endpoint"].(string); strings.TrimRight(strings.TrimSpace(persistedEndpoint), "/") != strings.TrimRight(strings.TrimSpace(AntigravityModelProbeBaseURLs(auth)[0]), "/") {
+		return false
+	}
+	items, ok := raw["discovered_models"].([]any)
+	if !ok || len(items) == 0 {
+		return false
+	}
+	for _, item := range items {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if ig, _ := entry["image_generation"].(bool); !ig {
+			continue
+		}
+		if id, _ := entry["id"].(string); strings.ToLower(strings.TrimSpace(id)) == normModel {
+			return true
+		}
+	}
+	return false
 }
 
 func validAntigravityModelEnum(value string) bool {

@@ -544,6 +544,13 @@ func applyCodexClientMaxContextLengthOverride(entry map[string]any, model map[st
 			entry["context_window"] = maxContextLength
 		}
 		entry["max_context_window"] = maxContextLength
+		return
+	}
+	if contextLength > 0 {
+		entry["context_window"] = contextLength
+		if existingMax := intModelValue(entry, "max_context_window"); existingMax > 0 && existingMax < contextLength {
+			entry["max_context_window"] = contextLength
+		}
 	}
 }
 

@@ -884,4 +884,10 @@ func TestParseAntigravityGroupedModelSkipsDeprecatedOrInternalHighestVariant(t *
 	if len(high.ThinkingLevels) != 2 || high.ThinkingLevels[0] != "low" || high.ThinkingLevels[1] != "high" {
 		t.Fatalf("expected thinking levels [low high], got %v", high.ThinkingLevels)
 	}
+	if _, hasDeprecatedTarget := hints.ThinkingGroups["gemini-helium"]["xhigh"]; hasDeprecatedTarget {
+		t.Fatalf("runtime ThinkingGroups retained deprecated xhigh switch target: %+v", hints.ThinkingGroups["gemini-helium"])
+	}
+	if _, hasHighTarget := hints.ThinkingGroups["gemini-helium"]["high"]; !hasHighTarget {
+		t.Fatalf("runtime ThinkingGroups missing surviving high target: %+v", hints.ThinkingGroups["gemini-helium"])
+	}
 }

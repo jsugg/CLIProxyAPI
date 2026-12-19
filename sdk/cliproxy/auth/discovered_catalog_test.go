@@ -28,6 +28,7 @@ func TestCodexOAuthExecutionUsesLiveDiscoveredCapabilities(t *testing.T) {
 	a := &Auth{
 		ID:       "codex-live-caps",
 		Provider: "codex",
+		Metadata: map[string]any{"access_token": "codex-tok"},
 		Attributes: map[string]string{
 			"plan_type": "pro",
 		},
@@ -48,6 +49,7 @@ func TestClaudeExecutionBindsPerCredentialDiscoveredCapabilities(t *testing.T) {
 	authA := &Auth{
 		ID:       "claude-a",
 		Provider: "claude",
+		Metadata: map[string]any{"access_token": "claude-tok-a"},
 		DiscoveredCatalog: NewDiscoveredModelCatalog([]*registry.ModelInfo{{
 			ID:       "claude-sonnet-6",
 			Object:   "model",
@@ -59,6 +61,7 @@ func TestClaudeExecutionBindsPerCredentialDiscoveredCapabilities(t *testing.T) {
 	authB := &Auth{
 		ID:       "claude-b",
 		Provider: "claude",
+		Metadata: map[string]any{"access_token": "claude-tok-b"},
 		DiscoveredCatalog: NewDiscoveredModelCatalog([]*registry.ModelInfo{{
 			ID:       "claude-sonnet-6",
 			Object:   "model",
@@ -78,6 +81,15 @@ func TestClaudeExecutionBindsPerCredentialDiscoveredCapabilities(t *testing.T) {
 	infoB, okB := ResolvedModelInfo(reqB)
 	if !okB || infoB == nil || infoB.Thinking == nil || infoB.Thinking.DisableType != "" || !slices.Equal(infoB.Thinking.Levels, []string{"low", "medium", "high", "max"}) {
 		t.Fatalf("expected restoreExecutionModel to rebind authB capability, got ok=%v info=%+v", okB, infoB)
+	}
+
+	// An OAuth credential without an active live catalog falls back to static Claude metadata
+	// rather than inheriting another credential's live capabilities from the global registry.
+	authStaticOnly := &Auth{ID: "claude-static-only", Provider: "claude", Metadata: map[string]any{"access_token": "claude-tok-static"}}
+	reqStatic := attachResolvedAPIKeyModelInfo(nil, cliproxyexecutor.Request{Model: "claude-opus-5-5"}, authStaticOnly, "claude-opus-5-5", "claude-opus-5-5")
+	infoStatic, okStatic := ResolvedModelInfo(reqStatic)
+	if !okStatic || infoStatic == nil || infoStatic.ID != "claude-opus-5-5" {
+		t.Fatalf("expected static Claude OAuth fallback to be bound, got ok=%v info=%+v", okStatic, infoStatic)
 	}
 }
 
