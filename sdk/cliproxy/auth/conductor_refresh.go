@@ -33,6 +33,10 @@ const (
 	refreshFailureBackoff   = 5 * time.Minute
 	invalidGrantBackoffBase = time.Minute
 	invalidGrantBackoffMax  = 30 * time.Minute
+	// invalidGrantSignInThreshold is how many consecutive invalid_grant answers
+	// for one unchanged refresh token prove, once its access token has expired,
+	// that only a new sign-in can restore the credential (about 7 minutes of retries).
+	invalidGrantSignInThreshold = 4
 	// refreshIneffectiveBackoff throttles refresh attempts when an executor returns
 	// success but the auth still evaluates as needing refresh (e.g. token expiry
 	// wasn't updated). Without this guard, the auto-refresh loop can tight-loop and
@@ -90,6 +94,29 @@ func (m *Manager) StopAutoRefresh() {
 	if stoppable, ok := sel.(StoppableSelector); ok && stoppable != nil {
 		stoppable.Stop()
 	}
+}
+
+// WaitForRefreshes blocks until every refresh now in flight has saved its result
+// or ctx ends. A provider may rotate the refresh token as soon as it is sent, so
+// exiting earlier can discard the only copy of the replacement.
+func (m *Manager) WaitForRefreshes(ctx context.Context) error {
+	var errWait error
+	m.refreshLocks.Range(func(id, _ any) bool {
+		release, errLock := m.lockRefreshContext(ctx, id.(string))
+		if errLock != nil {
+			errWait = errLock
+			return false
+		}
+		release()
+		return true
+	})
+	m.unsavedGrants.Range(func(id, grant any) bool {
+		if !m.saveUnsavedGrant(id.(string), grant.(*unsavedGrant)) {
+			errWait = errors.Join(errWait, fmt.Errorf("renewed credential %s could not be saved", id))
+		}
+		return true
+	})
+	return errWait
 }
 
 func (m *Manager) queueRefreshReschedule(authID string) {
@@ -1875,6 +1902,20 @@ func (m *Manager) refreshAuthForRequestWithOptions(ctx context.Context, id, fail
 			terminalRefresh := isTerminalRefreshError(current, err)
 			sanitizedRefreshErr := sanitizeRenewalError(current, err)
 			wasTerminalUnauthorized := hasUnauthorizedAuthFailure(current)
+			isDisabled = current.Disabled || current.Status == StatusDisabled
+			hasValidAccessToken := current.HasValidAccessToken(now)
+			// failedAccessToken is set only when upstream rejected this exact access
+			// token. Its expiry time no longer proves it is usable.
+			accessTokenRejected := failedAccessToken != "" && authMatchesTokenPartition(current, failedAccessToken)
+			if invalidGrant && !isDisabled {
+				if current.RenewalEventAt.IsZero() {
+					current.RenewalEventAt = now
+				}
+				if accessTokenRejected || !hasValidAccessToken && current.RefreshFailures+1 >= invalidGrantSignInThreshold {
+					terminalRefresh = true
+					sanitizedRefreshErr.Retryable = false
+				}
+			}
 			if wasTerminalUnauthorized {
 				current.Generation++
 				current.UpdatedAt = now
@@ -1925,11 +1966,6 @@ func (m *Manager) refreshAuthForRequestWithOptions(ctx context.Context, id, fail
 				current.RequiresSignIn = false
 			}
 
-			isDisabled = current.Disabled || current.Status == StatusDisabled
-			hasValidAccessToken := current.HasValidAccessToken(now)
-			// failedAccessToken is set only when upstream rejected this exact access
-			// token. Its expiry time no longer proves it is usable.
-			accessTokenRejected := failedAccessToken != "" && authMatchesTokenPartition(current, failedAccessToken)
 			if isDisabled && invalidGrant {
 				current.Unavailable = true
 				current.Status = StatusDisabled

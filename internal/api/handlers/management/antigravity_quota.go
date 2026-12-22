@@ -32,6 +32,10 @@ type googleVerificationError struct{ url string }
 
 func (*googleVerificationError) Error() string { return "verification_required" }
 
+// SubscriptionReadFinal keeps a verification demand visible instead of hiding it
+// behind an older reading.
+func (*googleVerificationError) SubscriptionReadFinal() bool { return true }
+
 func googleVerification(raw map[string]any) *googleVerificationError {
 	detail, _ := raw["error"].(map[string]any)
 	details, _ := detail["details"].([]any)
@@ -119,6 +123,29 @@ func googleQuotaPost(ctx context.Context, client *http.Client, endpoint, token, 
 	}
 	date, _ := http.ParseTime(res.Header.Get("Date"))
 	return raw, date, nil
+}
+
+// fetchGoogleQuota renews an expiring token, then reads and projects the quota.
+func (h *Handler) fetchGoogleQuota(ctx context.Context, a *coreauth.Auth) (*coreauth.Auth, []byte, error) {
+	if antigravityTokenNeedsRefresh(a.Metadata) {
+		refreshed, errRefresh := h.authManager.ForceRefreshAuth(ctx, a.ID)
+		if errRefresh != nil {
+			return a, nil, errRefresh
+		}
+		if !sameGoogleQuotaGrant(refreshed, a) || refreshed.Disabled || refreshed.Status == coreauth.StatusDisabled || refreshed.RequiresSignIn {
+			return a, nil, coreauth.ErrStaleSubscriptionObservation
+		}
+		a = refreshed
+	}
+	quota, err := h.observeGoogleQuota(ctx, a)
+	if current, ok := h.authManager.GetByID(a.ID); !ok || !coreauth.SubscriptionObservationMatchesCredential(current, a) {
+		return a, nil, coreauth.ErrStaleSubscriptionObservation
+	}
+	if err != nil {
+		return a, nil, err
+	}
+	body, err := json.Marshal(quota)
+	return a, body, err
 }
 
 func (h *Handler) observeGoogleQuota(ctx context.Context, a *coreauth.Auth) (map[string]any, error) {

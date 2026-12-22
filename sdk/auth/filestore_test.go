@@ -1,12 +1,16 @@
 package auth
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -565,5 +569,38 @@ func TestLabelForCopilotUsesGitHubLogin(t *testing.T) {
 	}
 	if got := store.labelFor(map[string]any{"type": "codex", "username": "octo-cat"}); got != "" {
 		t.Fatalf("non-copilot username label = %q, want empty", got)
+	}
+}
+
+func TestFileTokenStoreSaveReplacesCredentialAtomically(t *testing.T) {
+	for _, storage := range []bool{false, true} {
+		t.Run(fmt.Sprintf("storage=%v", storage), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "claude-user.json")
+			original := []byte(`{"type":"claude","refresh_token":"old"}`)
+			if err := os.WriteFile(path, original, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// A second link to the old file shows whether it was truncated in place.
+			previous := filepath.Join(dir, "previous")
+			if err := os.Link(path, previous); err != nil {
+				t.Skipf("hard links unavailable: %v", err)
+			}
+			store := NewFileTokenStore()
+			store.SetBaseDir(dir)
+			auth := &cliproxyauth.Auth{ID: "claude-user.json", FileName: "claude-user.json", Provider: "claude", Metadata: map[string]any{"type": "claude", "refresh_token": "new"}}
+			if storage {
+				auth.Storage = &claude.ClaudeTokenStorage{RefreshToken: "new"}
+			}
+			if _, err := store.Save(context.Background(), auth); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := os.ReadFile(previous); !bytes.Equal(got, original) {
+				t.Fatalf("credential was rewritten in place, so a failed write would destroy it: %s", got)
+			}
+			if got, _ := os.ReadFile(path); !strings.Contains(string(got), `"refresh_token":"new"`) {
+				t.Fatalf("saved credential = %s", got)
+			}
+		})
 	}
 }

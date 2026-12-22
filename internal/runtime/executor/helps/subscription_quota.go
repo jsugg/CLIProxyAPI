@@ -16,30 +16,17 @@ import (
 )
 
 // SubscriptionQuotaError contains no upstream body or credential material.
-type SubscriptionQuotaError struct {
-	Status     int
-	RetryAfter time.Duration
-}
+type SubscriptionQuotaError = coreauth.SubscriptionQuotaError
 
 // SubscriptionQuotaAccountID pins a ChatGPT usage read to the stored account.
 func SubscriptionQuotaAccountID(a *coreauth.Auth) string {
 	return coreauth.CodexEffectiveAccountID(a)
 }
 
-func (e *SubscriptionQuotaError) Error() string { return "subscription quota read failed" }
-
 // FetchSubscriptionQuota is deliberately GET-only. It cannot spend reset credits
 // or generate tokens, and never follows a redirect with subscription credentials.
+// One Claude read carries usage, spend and reset grants for every consumer.
 func FetchSubscriptionQuota(ctx context.Context, cfg *config.Config, a *coreauth.Auth) ([]byte, error) {
-	return fetchSubscriptionUsage(ctx, cfg, a, false)
-}
-
-// FetchSubscriptionUsage includes spend data for the management quota view.
-func FetchSubscriptionUsage(ctx context.Context, cfg *config.Config, a *coreauth.Auth) ([]byte, error) {
-	return fetchSubscriptionUsage(ctx, cfg, a, true)
-}
-
-func fetchSubscriptionUsage(ctx context.Context, cfg *config.Config, a *coreauth.Auth, includeSpend bool) ([]byte, error) {
 	if a == nil || (a.Provider != "claude" && a.Provider != "codex" && a.Provider != copilot.Provider) || a.Disabled || a.Status == coreauth.StatusDisabled || a.RequiresSignIn || strings.TrimSpace(a.Attributes["api_key"]) != "" || strings.TrimSpace(a.Attributes["base_url"]) != "" {
 		return nil, errors.New("subscription quota unsupported")
 	}
@@ -53,12 +40,8 @@ func fetchSubscriptionUsage(ctx context.Context, cfg *config.Config, a *coreauth
 	if strings.TrimSpace(token) == "" {
 		return nil, errors.New("subscription credential unavailable")
 	}
-	target := "https://api.anthropic.com/api/oauth/usage?skip_spend=1"
+	target := "https://api.anthropic.com/api/oauth/usage?cedar_ember=1"
 	switch a.Provider {
-	case "claude":
-		if includeSpend {
-			target = "https://api.anthropic.com/api/oauth/usage"
-		}
 	case "codex":
 		target = "https://chatgpt.com/backend-api/wham/usage"
 	case copilot.Provider:

@@ -79,7 +79,7 @@ func (h *Handler) RequestDevinToken(c *gin.Context) {
 
 func (h *Handler) completeDevinOAuth(ctx context.Context, authDir, state, codeVerifier string, authSvc devinOAuthService) {
 	sessionProxyURL := GetOAuthSessionProxyURL(state)
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, oauthCallbackWait)
 	defer cancel()
 	go watchOAuthSessionCancel(ctx, cancel, state, "devin")
 
@@ -144,7 +144,7 @@ func waitDevinOAuthCallback(ctx context.Context, path, state string) (*oauthCall
 			return nil, errOAuthSessionNotPending
 		}
 		if ctx.Err() != nil {
-			return nil, errors.New("Timeout waiting for OAuth callback")
+			return nil, errors.New(oauthTimeoutMessage)
 		}
 		data, errRead := os.ReadFile(path)
 		if errRead == nil {
@@ -159,7 +159,7 @@ func waitDevinOAuthCallback(ctx context.Context, path, state string) (*oauthCall
 		}
 		select {
 		case <-ctx.Done():
-			return nil, errors.New("Timeout waiting for OAuth callback")
+			return nil, errors.New(oauthTimeoutMessage)
 		case <-ticker.C:
 		}
 	}

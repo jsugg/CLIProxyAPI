@@ -2,14 +2,13 @@ package cliproxy
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"net/http"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
@@ -20,13 +19,13 @@ type subscriptionQuotaCheck struct {
 	failures int
 }
 
-type copilotInitialProbeIdentity struct {
-	epoch     uint64
-	tokenHash [32]byte
+type initialProbeIdentity struct {
+	epoch uint64
+	grant string
 }
 
-type copilotInitialProbeCheck struct {
-	identity copilotInitialProbeIdentity
+type initialProbeCheck struct {
+	identity initialProbeIdentity
 	next     time.Time
 	failures int
 }
@@ -36,8 +35,11 @@ type subscriptionQuotaMonitor struct {
 	fetch         func(context.Context, *coreauth.Auth) ([]byte, error)
 	refresh       func(context.Context, *coreauth.Auth) (*coreauth.Auth, error)
 	checks        map[string]subscriptionQuotaCheck
-	initialChecks map[string]copilotInitialProbeCheck
-	probed        map[string]copilotInitialProbeIdentity
+	initialChecks map[string]initialProbeCheck
+	probed        map[string]initialProbeIdentity
+	// routable reports whether a seat has registered models yet. Probing earlier
+	// would leave a model-scoped limit with no model to cool.
+	routable func(id string) bool
 }
 
 func newSubscriptionQuotaMonitor(m *coreauth.Manager, fetch func(context.Context, *coreauth.Auth) ([]byte, error)) *subscriptionQuotaMonitor {
@@ -50,16 +52,8 @@ func newSubscriptionQuotaMonitor(m *coreauth.Manager, fetch func(context.Context
 		fetch:         fetch,
 		refresh:       refresh,
 		checks:        make(map[string]subscriptionQuotaCheck),
-		initialChecks: make(map[string]copilotInitialProbeCheck),
-		probed:        make(map[string]copilotInitialProbeIdentity),
-	}
-}
-
-func copilotProbeIdentityFor(a *coreauth.Auth) copilotInitialProbeIdentity {
-	raw, _ := a.Metadata["refresh_token"].(string)
-	return copilotInitialProbeIdentity{
-		epoch:     a.RegistrationEpoch,
-		tokenHash: sha256.Sum256([]byte(strings.TrimSpace(raw))),
+		initialChecks: make(map[string]initialProbeCheck),
+		probed:        make(map[string]initialProbeIdentity),
 	}
 }
 
@@ -67,6 +61,9 @@ func (s *Service) monitorSubscriptionQuota(ctx context.Context) {
 	monitor := newSubscriptionQuotaMonitor(s.coreManager, func(ctx context.Context, a *coreauth.Auth) ([]byte, error) {
 		return helps.FetchSubscriptionQuota(ctx, s.currentConfig(), a)
 	})
+	monitor.routable = func(id string) bool {
+		return len(registry.GetGlobalRegistry().GetModelsForClient(id)) > 0
+	}
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	monitor.check(ctx, time.Now())
@@ -80,9 +77,37 @@ func (s *Service) monitorSubscriptionQuota(ctx context.Context) {
 	}
 }
 
+// read performs one usage read, renewing a rejected access token once.
+func (m *subscriptionQuotaMonitor) read(ctx context.Context, a *coreauth.Auth) (*coreauth.Auth, []byte, error) {
+	body, err := m.fetch(ctx, a)
+	var upstream *helps.SubscriptionQuotaError
+	if errors.As(err, &upstream) && upstream.Status == http.StatusUnauthorized &&
+		m.refresh != nil && coreauth.CanRefreshSubscriptionQuotaAuth(a) {
+		refreshed, errRefresh := m.refresh(ctx, a)
+		if errRefresh == nil && coreauth.SubscriptionQuotaTokenRotated(a, refreshed) {
+			body, err = m.fetch(ctx, refreshed)
+			return refreshed, body, err
+		}
+		if errors.Is(errRefresh, coreauth.ErrStaleSubscriptionObservation) {
+			err = errRefresh
+		}
+	}
+	return a, body, err
+}
+
+// nextCheck spaces rechecks by failure count, never before the provider allows.
+func nextCheck(now time.Time, failures int, err error) time.Time {
+	next := now.Add(5 * time.Minute * time.Duration(max(1, min(failures, 6))))
+	var failed *coreauth.SubscriptionReadError
+	if errors.As(err, &failed) && failed.RetryAt.After(next) {
+		next = failed.RetryAt
+	}
+	return next
+}
+
 // Cooled OAuth accounts are rechecked at most once per five minutes. Uncooled
-// Copilot seats are also probed once at startup or after credential replacement
-// so exhausted seats are cooled before routing sends inference traffic to them.
+// seats are probed once at startup or after credential replacement so exhausted
+// seats are cooled before routing sends inference traffic to them.
 func (m *subscriptionQuotaMonitor) check(ctx context.Context, now time.Time) {
 	if ctx.Err() != nil || m.manager.HomeEnabled() {
 		return
@@ -95,7 +120,7 @@ func (m *subscriptionQuotaMonitor) check(ctx context.Context, now time.Time) {
 	type probeJob struct {
 		auth     *coreauth.Auth
 		initial  bool
-		identity copilotInitialProbeIdentity
+		identity initialProbeIdentity
 	}
 	var due []probeJob
 	for _, a := range auths {
@@ -106,6 +131,7 @@ func (m *subscriptionQuotaMonitor) check(ctx context.Context, now time.Time) {
 		if a.Attributes["base_url"] != "" {
 			continue
 		}
+		identity := initialProbeIdentity{epoch: a.RegistrationEpoch, grant: coreauth.SubscriptionGrantKey(a)}
 		if coreauth.SubscriptionQuotaNeedsRefresh(a, now) {
 			live[a.ID] = true
 			check, ok := m.checks[a.ID]
@@ -114,19 +140,21 @@ func (m *subscriptionQuotaMonitor) check(ctx context.Context, now time.Time) {
 				m.checks[a.ID] = check
 			}
 			if !check.next.After(now) && len(due) < 64 {
-				due = append(due, probeJob{auth: a})
+				due = append(due, probeJob{auth: a, identity: identity})
 			}
 			continue
 		}
 		if coreauth.SubscriptionQuotaNeedsInitialProbe(a, now) {
-			identity := copilotProbeIdentityFor(a)
 			if prev, ok := m.probed[a.ID]; ok && prev == identity {
+				continue
+			}
+			if m.routable != nil && !m.routable(a.ID) {
 				continue
 			}
 			liveInitial[a.ID] = true
 			check, ok := m.initialChecks[a.ID]
 			if !ok || check.identity != identity {
-				check = copilotInitialProbeCheck{identity: identity, next: now}
+				check = initialProbeCheck{identity: identity, next: now}
 				m.initialChecks[a.ID] = check
 			}
 			if !check.next.After(now) && len(due) < 64 {
@@ -152,7 +180,7 @@ func (m *subscriptionQuotaMonitor) check(ctx context.Context, now time.Time) {
 	type outcome struct {
 		id        string
 		initial   bool
-		identity  copilotInitialProbeIdentity
+		identity  initialProbeIdentity
 		err       error
 		recovered bool
 	}
@@ -165,24 +193,17 @@ func (m *subscriptionQuotaMonitor) check(ctx context.Context, now time.Time) {
 				if ctx.Err() != nil {
 					continue
 				}
-				authSnapshot := job.auth
-				body, err := m.fetch(ctx, authSnapshot)
-				var upstream *helps.SubscriptionQuotaError
-				if errors.As(err, &upstream) && upstream.Status == http.StatusUnauthorized &&
-					m.refresh != nil && coreauth.CanRefreshSubscriptionQuotaAuth(authSnapshot) {
-					refreshed, errRefresh := m.refresh(ctx, authSnapshot)
-					if errRefresh == nil && coreauth.SubscriptionQuotaTokenRotated(authSnapshot, refreshed) {
-						authSnapshot = refreshed
-						body, err = m.fetch(ctx, authSnapshot)
-					} else if errors.Is(errRefresh, coreauth.ErrStaleSubscriptionObservation) {
-						err = errRefresh
-					}
+				reading, err := m.manager.ReadSubscriptionUsage(ctx, job.auth, coreauth.SubscriptionReadOptions{Refresh: !job.initial, Now: now}, m.read)
+				if err == nil && reading.Stale {
+					err = &coreauth.SubscriptionReadError{Cause: errors.New("subscription usage is rate limited"), RetryAt: reading.RetryAt}
 				}
-				recovered := false
 				if err == nil {
-					recovered, err = m.manager.ReconcileSubscriptionQuota(ctx, authSnapshot, body)
+					err = reading.SaveError
 				}
-				results <- outcome{job.auth.ID, job.initial, job.identity, err, recovered}
+				if errors.Is(err, coreauth.ErrStaleSubscriptionObservation) && !job.initial {
+					err = nil
+				}
+				results <- outcome{job.auth.ID, job.initial, job.identity, err, reading.Recovered}
 			}
 		})
 	}
@@ -199,9 +220,11 @@ func (m *subscriptionQuotaMonitor) check(ctx context.Context, now time.Time) {
 	workers.Wait()
 	close(results)
 	for result := range results {
+		if result.err == nil {
+			m.probed[result.id] = result.identity
+		}
 		if result.initial {
 			if result.err == nil {
-				m.probed[result.id] = result.identity
 				if cur, ok := m.initialChecks[result.id]; ok && cur.identity == result.identity {
 					delete(m.initialChecks, result.id)
 				}
@@ -211,34 +234,18 @@ func (m *subscriptionQuotaMonitor) check(ctx context.Context, now time.Time) {
 			if !ok || check.identity != result.identity {
 				continue
 			}
-			delay := 5 * time.Minute
 			check.failures++
-			if check.failures > 1 {
-				delay *= time.Duration(min(check.failures, 6))
-			}
-			var upstream *helps.SubscriptionQuotaError
-			if errors.As(result.err, &upstream) && upstream.RetryAfter > delay {
-				delay = upstream.RetryAfter
-			}
-			check.next = now.Add(delay)
+			check.next = nextCheck(now, check.failures, result.err)
 			m.initialChecks[result.id] = check
 			continue
 		}
 		check := m.checks[result.id]
-		delay := 5 * time.Minute
 		if result.err != nil {
 			check.failures++
-			if check.failures > 1 {
-				delay *= time.Duration(min(check.failures, 6))
-			}
-			var upstream *helps.SubscriptionQuotaError
-			if errors.As(result.err, &upstream) && upstream.RetryAfter > delay {
-				delay = upstream.RetryAfter
-			}
 		} else {
 			check.failures = 0
 		}
-		check.next = now.Add(delay)
+		check.next = nextCheck(now, check.failures, result.err)
 		m.checks[result.id] = check
 		if result.recovered {
 			log.WithField("provider", "subscription").Info("quota restored; routing cooldown reconciled")

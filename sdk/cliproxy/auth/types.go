@@ -64,6 +64,8 @@ type Auth struct {
 	// subscriptionQuotaRevision fences usage reads against new quota failures,
 	// without invalidating recovery when unrelated successful requests complete.
 	subscriptionQuotaRevision uint64
+	// subscriptionResetAt is when the provider last confirmed a claimed usage reset.
+	subscriptionResetAt time.Time
 	// Index is a stable runtime identifier derived from auth metadata (not persisted).
 	Index string `json:"-"`
 	// Provider is the upstream provider key (e.g. "gemini", "claude").
@@ -136,7 +138,7 @@ type Auth struct {
 	RequiresSignIn bool `json:"-"`
 	// RefreshError stores the sanitized last refresh failure without being overwritten by request execution results.
 	RefreshError *Error `json:"-"`
-	// RenewalEventAt records when the deduplicated terminal renewal failure event was first observed for the current grant.
+	// RenewalEventAt records when the provider first rejected the current grant.
 	RenewalEventAt time.Time `json:"-"`
 	// AdoptedAt records when the current credential version was adopted into runtime state.
 	AdoptedAt time.Time `json:"-"`
@@ -1495,6 +1497,23 @@ func (a *Auth) RenewalStateAt(now time.Time) string {
 	return RenewalStateAwaitingFirstRenewal
 }
 
+// SignInRequiredSince returns when the credential stopped being renewable, or
+// zero when no sign-in is needed. Failure times are not persisted, so an access
+// token that expired without a renewal bounds the answer after a restart.
+func (a *Auth) SignInRequiredSince() time.Time {
+	if a == nil || !a.RequiresSignIn {
+		return time.Time{}
+	}
+	since := a.RenewalEventAt
+	if since.IsZero() {
+		since = a.UpdatedAt
+	}
+	if exp, ok := a.AccessTokenExpirationTime(); ok && exp.Unix() > 0 && exp.Before(since) {
+		since = exp
+	}
+	return since
+}
+
 // RecoveryStageAt returns the structured post-login / runtime adoption and verification stage at the given time.
 func (a *Auth) RecoveryStageAt(now time.Time) string {
 	if a == nil {
@@ -1503,10 +1522,15 @@ func (a *Auth) RecoveryStageAt(now time.Time) string {
 	if now.IsZero() {
 		now = time.Now()
 	}
+	return a.RecoveryStage(a.hasActiveQuotaBlock(now))
+}
+
+// RecoveryStage returns the recovery stage for a known seat-level quota verdict.
+func (a *Auth) RecoveryStage(quotaBlocked bool) string {
 	if a.RequiresSignIn {
 		return RecoveryStageSignInRequired
 	}
-	if a.hasActiveQuotaBlock(now) {
+	if quotaBlocked {
 		return RecoveryStageQuotaBlocked
 	}
 	if a.RenewalVerified {

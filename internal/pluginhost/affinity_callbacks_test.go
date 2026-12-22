@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -132,6 +133,29 @@ func TestHostAffinityLookupCallback_Contract(t *testing.T) {
 		}
 		if resp.ObservedAt.IsZero() {
 			t.Fatalf("observed_at is zero")
+		}
+	})
+
+	t.Run("another model's cooldown does not mark the session unavailable", func(t *testing.T) {
+		retry := time.Hour
+		lookup := func() pluginapi.HostAffinityLookupResponse {
+			reqPayload, _ := json.Marshal(pluginapi.HostAffinityLookupRequest{Provider: "anthropic", Model: "claude-3-7-sonnet", SessionID: "bound-session-1"})
+			rawResp, errCall := host.callFromPlugin(context.Background(), pluginabi.MethodHostAffinityLookup, reqPayload)
+			if errCall != nil {
+				t.Fatal(errCall)
+			}
+			resp, errDecode := decodeRPCEnvelope[pluginapi.HostAffinityLookupResponse](rawResp)
+			if errDecode != nil {
+				t.Fatal(errDecode)
+			}
+			return resp
+		}
+		manager.MarkResult(context.Background(), coreauth.Result{AuthID: authA.ID, Provider: "anthropic", Model: "claude-other", RetryAfter: &retry, Error: &coreauth.Error{HTTPStatus: 429}})
+		if lookup().Unavailable {
+			t.Fatal("seat reported unavailable for a model that still works")
+		}
+		if _, _, errReset := manager.ResetQuota(context.Background(), authA.ID); errReset != nil {
+			t.Fatal(errReset)
 		}
 	})
 

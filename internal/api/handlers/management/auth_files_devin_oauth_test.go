@@ -251,7 +251,7 @@ func TestWaitDevinOAuthCallbackExpiredContext(t *testing.T) {
 	ctx, cancel := context.WithDeadline(context.Background(), time.Unix(1, 0))
 	defer cancel()
 	_, errWait := waitDevinOAuthCallback(ctx, filepath.Join(t.TempDir(), "missing.oauth"), state)
-	if errWait == nil || errWait.Error() != "Timeout waiting for OAuth callback" {
+	if errWait == nil || errWait.Error() != oauthTimeoutMessage {
 		t.Fatalf("error = %v", errWait)
 	}
 }

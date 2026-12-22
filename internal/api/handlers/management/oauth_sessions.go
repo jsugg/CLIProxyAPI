@@ -20,7 +20,14 @@ const (
 	oauthSessionTTL          = 30 * time.Minute
 	oauthCompletedSessionTTL = time.Minute
 	maxOAuthStateLength      = 128
+
+	oauthTimeoutMessage = "This sign-in timed out. Start a new sign-in."
+	oauthExpiredMessage = "This sign-in expired or was replaced. Start a new sign-in."
 )
+
+// oauthCallbackWait ends just before the session does, so the timeout is recorded
+// on a live session and a late callback gets an explanation.
+var oauthCallbackWait = oauthSessionTTL - 10*time.Second
 
 const (
 	oauthSessionSourceBuiltin = "builtin"
@@ -756,6 +763,19 @@ func writeOAuthCallbackFile(authDir, canonicalProvider, state, code, errorMessag
 		return "", fmt.Errorf("publish oauth callback file: %w", errRename)
 	}
 	return filePath, nil
+}
+
+// OAuthCallbackFailureMessage explains to the person signing in why their
+// callback was not accepted.
+func OAuthCallbackFailureMessage(state string) string {
+	session, ok := oauthSessions.Get(state)
+	switch {
+	case ok && session.Completed:
+		return "This sign-in is already finished. You can close this window."
+	case ok && session.Status != "":
+		return session.Status
+	}
+	return oauthExpiredMessage
 }
 
 func WriteOAuthCallbackFileForPendingSession(authDir, provider, state, code, errorMessage string) (string, error) {

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1246,6 +1247,15 @@ func (s *FillFirstSelector) Pick(ctx context.Context, provider, model string, op
 func IsAuthAvailableForModel(auth *Auth, model string, now time.Time) bool {
 	blocked, _, _ := isAuthBlockedForModel(auth, model, now)
 	return !blocked
+}
+
+// CanServeAnyModel reports whether routing could offer this credential at least
+// one of the given models now. It follows the same rules as request selection.
+func (a *Auth) CanServeAnyModel(models []string, now time.Time) bool {
+	return slices.ContainsFunc(models, func(model string) bool {
+		blocked, _, _ := isAuthBlockedForModel(a, model, now)
+		return !blocked
+	})
 }
 
 func isAuthBlockedForModel(auth *Auth, model string, now time.Time) (bool, blockReason, time.Time) {

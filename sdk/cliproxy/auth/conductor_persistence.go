@@ -223,6 +223,70 @@ func (m *Manager) lockAuthMutationWithPersistCancel(ctx context.Context, id stri
 // persistLocked requires m.mu and the credential mutation gate. Never pass a
 // published object to Store.Save: readers and runtime-only writers remain live
 // during I/O. Only the store's delta is merged back, preserving intervening edits.
+const (
+	unsavedGrantRetryBase = 5 * time.Second
+	unsavedGrantRetryMax  = 5 * time.Minute
+)
+
+type unsavedGrant struct {
+	epoch, version uint64
+	// spent is the refresh token still on disk, already replaced by the provider.
+	spent string
+}
+
+// keepUnsavedGrant retries saving a rotated grant that exists only in memory. A
+// restart would otherwise load the spent token and force a new sign-in. Codex
+// recovers the same loss from its refresh journal.
+func (m *Manager) keepUnsavedGrant(auth *Auth, spent string) {
+	if spent == "" || IsCodexAuthRecord(auth) {
+		return
+	}
+	if earlier, ok := m.unsavedGrants.Load(auth.ID); ok {
+		// The disk still holds the oldest unsaved token, not the latest one.
+		spent = earlier.(*unsavedGrant).spent
+	}
+	grant := &unsavedGrant{epoch: auth.RegistrationEpoch, version: auth.CredentialVersion, spent: spent}
+	m.unsavedGrants.Store(auth.ID, grant)
+	m.scheduleUnsavedGrant(auth.ID, grant, unsavedGrantRetryBase)
+}
+
+func (m *Manager) scheduleUnsavedGrant(id string, grant *unsavedGrant, delay time.Duration) {
+	time.AfterFunc(delay, func() {
+		if !m.saveUnsavedGrant(id, grant) {
+			m.scheduleUnsavedGrant(id, grant, min(2*delay, unsavedGrantRetryMax))
+		}
+	})
+}
+
+// saveUnsavedGrant reports whether no further attempt is needed.
+func (m *Manager) saveUnsavedGrant(id string, grant *unsavedGrant) bool {
+	release := m.lockAuthMutation(id)
+	defer release()
+	if current, ok := m.unsavedGrants.Load(id); !ok || current != grant {
+		return true
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	auth := m.auths[id]
+	if auth == nil || auth.RegistrationEpoch != grant.epoch || auth.CredentialVersion != grant.version {
+		m.unsavedGrants.CompareAndDelete(id, grant)
+		return true
+	}
+	if errPersist := m.persistLocked(context.Background(), auth); errPersist != nil {
+		return false
+	}
+	m.unsavedGrants.CompareAndDelete(id, grant)
+	log.WithFields(log.Fields{"auth_id": id, "credential": id, "provider": auth.Provider}).Info("saved the renewed credential after an earlier failure")
+	return true
+}
+
+// carriesSpentGrant reports whether a file reload would replace a renewed
+// credential with the spent token it has not yet overwritten on disk.
+func (m *Manager) carriesSpentGrant(snapshot *Auth) bool {
+	grant, ok := m.unsavedGrants.Load(snapshot.ID)
+	return ok && authRefreshToken(snapshot) == grant.(*unsavedGrant).spent
+}
+
 func (m *Manager) persistLocked(ctx context.Context, auth *Auth) error {
 	before := auth.Clone()
 	saved := auth.Clone()

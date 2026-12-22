@@ -8,15 +8,16 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	log "github.com/sirupsen/logrus"
 )
 
-// ObserveSubscriptionQuota reads provider quota for one credential. Credentials and
-// raw provider payloads stay on the hub, including on error and redirect paths.
+// ObserveSubscriptionQuota returns provider quota for one credential. Credentials
+// and raw provider payloads stay on the hub, including on error and redirect paths.
 func (h *Handler) ObserveSubscriptionQuota(c *gin.Context) {
 	var request struct {
 		AuthIndex string `json:"auth_index"`
+		Refresh   bool   `json:"refresh"`
 	}
 	c.Header("Cache-Control", "no-store")
 	if h.authManager == nil {
@@ -36,44 +37,37 @@ func (h *Handler) ObserveSubscriptionQuota(c *gin.Context) {
 		c.JSON(404, gin.H{"error": "credential_not_found"})
 		return
 	}
-	if a.Disabled || a.Status == coreauth.StatusDisabled || a.RequiresSignIn || a.Attributes["api_key"] != "" || a.Attributes["base_url"] != "" {
+	if a.Disabled || a.Status == coreauth.StatusDisabled || a.Attributes["api_key"] != "" || a.Attributes["base_url"] != "" {
 		c.JSON(400, gin.H{"error": "credential_unavailable"})
 		return
 	}
+	if a.RequiresSignIn {
+		respondSignInRequired(c, a)
+		return
+	}
 	ctx := c.Request.Context()
-	var quota any
+	var reading coreauth.SubscriptionReading
 	var err error
 	switch a.Provider {
 	case "antigravity":
-		if antigravityTokenNeedsRefresh(a.Metadata) {
-			refreshed, refreshErr := h.authManager.ForceRefreshAuth(ctx, a.ID)
-			if refreshErr != nil {
-				c.JSON(502, gin.H{"error": "quota_read_failed"})
-				return
-			}
-			if !sameGoogleQuotaGrant(refreshed, a) || refreshed.Disabled || refreshed.Status == coreauth.StatusDisabled || refreshed.RequiresSignIn {
-				c.JSON(409, gin.H{"error": "credential_changed"})
-				return
-			}
-			a = refreshed
-		}
-		quota, err = h.observeGoogleQuota(ctx, a)
+		reading, err = h.authManager.ReadSubscriptionUsage(ctx, a, coreauth.SubscriptionReadOptions{Refresh: request.Refresh}, h.fetchGoogleQuota)
 	case "claude", "codex", "copilot":
-		var body []byte
-		a, body, err = h.fetchSubscriptionQuotaWithRefresh(ctx, a, true)
-		if err == nil {
-			quota, err = displaySubscriptionUsage(a.Provider, body)
-		}
-		if err == nil {
-			_, err = h.authManager.ReconcileCredentialQuotaObservation(ctx, a, body)
-		}
+		reading, err = h.readSubscriptionUsage(ctx, a, request.Refresh)
 	default:
 		c.JSON(400, gin.H{"error": "quota_unsupported"})
 		return
 	}
+	used := a
+	if err == nil {
+		used = reading.Auth
+	}
 	current, exists := h.authManager.GetByID(a.ID)
-	if errors.Is(err, coreauth.ErrStaleSubscriptionObservation) || !exists || (a.Provider == "antigravity" && !sameGoogleQuotaGrant(a, current)) || !coreauth.SubscriptionObservationMatchesCredential(current, a) || current.Disabled || current.Status == coreauth.StatusDisabled || (err == nil && current.RequiresSignIn) {
+	if errors.Is(err, coreauth.ErrStaleSubscriptionObservation) || !exists || !coreauth.SameSubscriptionGrant(current, used) || (a.Provider == "antigravity" && !sameGoogleQuotaGrant(used, current)) || current.Disabled || current.Status == coreauth.StatusDisabled {
 		c.JSON(409, gin.H{"error": "credential_changed"})
+		return
+	}
+	if current.RequiresSignIn {
+		respondSignInRequired(c, current)
 		return
 	}
 	if err != nil {
@@ -86,15 +80,54 @@ func (h *Handler) ObserveSubscriptionQuota(c *gin.Context) {
 			c.JSON(http.StatusForbidden, detail)
 			return
 		}
-		detail := gin.H{"error": "quota_read_failed"}
-		var upstream *helps.SubscriptionQuotaError
-		if errors.As(err, &upstream) {
-			detail["upstream_status"] = upstream.Status
-		}
-		c.JSON(http.StatusBadGateway, detail)
+		c.JSON(http.StatusBadGateway, quotaReadFailure("quota_read_failed", err))
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"provider": a.Provider, "auth_index": a.EnsureIndex(), "observed_at": time.Now().UTC(), "quota": quota})
+	response, errDisplay := displaySubscriptionReading(a.Provider, reading)
+	if errDisplay != nil {
+		c.JSON(http.StatusBadGateway, quotaReadFailure("quota_read_failed", errDisplay))
+		return
+	}
+	if reading.SaveError != nil {
+		log.Warn("subscription quota reconciliation could not be saved")
+	}
+	response["auth_index"] = a.EnsureIndex()
+	c.JSON(http.StatusOK, response)
+}
+
+func respondSignInRequired(c *gin.Context, a *coreauth.Auth) {
+	c.JSON(http.StatusBadRequest, gin.H{"error": "sign_in_required", "sign_in_required_since": a.SignInRequiredSince().UTC().Format(time.RFC3339)})
+}
+
+func displaySubscriptionReading(provider string, reading coreauth.SubscriptionReading) (gin.H, error) {
+	response := gin.H{"provider": provider, "observed_at": reading.ObservedAt, "stale": reading.Stale}
+	if reading.Stale {
+		response["upstream_status"] = reading.UpstreamStatus
+		response["retry_at"] = reading.RetryAt.UTC().Format(time.RFC3339)
+	}
+	if provider == "antigravity" {
+		// fetchGoogleQuota already projected the provider payload.
+		response["quota"] = json.RawMessage(reading.Body)
+		return response, nil
+	}
+	quota, err := displaySubscriptionUsage(provider, reading.Body)
+	if err != nil {
+		return nil, err
+	}
+	response["quota"] = quota
+	if provider == "claude" {
+		var grants struct {
+			Block json.RawMessage `json:"cedar_ember"`
+		}
+		if err = json.Unmarshal(reading.Body, &grants); err != nil {
+			return nil, err
+		}
+		response["reset_grants"] = nil
+		if len(grants.Block) > 0 {
+			response["reset_grants"] = grants.Block
+		}
+	}
+	return response, nil
 }
 
 type quotaFields map[string]quotaFields

@@ -434,3 +434,58 @@ func TestSubscriptionMonitor401RefreshFencesSupersededCredential(t *testing.T) {
 		t.Fatalf("replacement token was overwritten: %q", tok)
 	}
 }
+
+func TestSubscriptionMonitorProbesClaudeAndCodexOncePerSignIn(t *testing.T) {
+	reset := time.Now().Add(72 * time.Hour)
+	for _, tc := range []struct{ provider, healthy, exhausted string }{
+		{"claude",
+			fmt.Sprintf(`{"five_hour":null,"seven_day":{"utilization":5,"resets_at":%q}}`, reset.Format(time.RFC3339)),
+			fmt.Sprintf(`{"five_hour":null,"seven_day":{"utilization":100,"resets_at":%q}}`, reset.Format(time.RFC3339))},
+		{"codex",
+			fmt.Sprintf(`{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":5,"reset_at":%d}}}`, reset.Unix()),
+			fmt.Sprintf(`{"rate_limit":{"allowed":false,"limit_reached":true,"primary_window":{"used_percent":100,"reset_at":%d}}}`, reset.Unix())},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			m := coreauth.NewManager(nil, nil, nil)
+			m.RegisterExecutor(&testSubscriptionRefreshExecutor{provider: tc.provider, refreshFn: func(_ context.Context, a *coreauth.Auth) (*coreauth.Auth, error) {
+				a.Metadata["access_token"], a.Metadata["refresh_token"] = "access-2", "refresh-2"
+				return a, nil
+			}})
+			if _, err := m.Register(context.Background(), &coreauth.Auth{ID: t.Name(), Provider: tc.provider, Status: coreauth.StatusActive, Metadata: map[string]any{"access_token": "access-1", "refresh_token": "refresh-1"}}); err != nil {
+				t.Fatal(err)
+			}
+			calls, body, routable := 0, tc.healthy, false
+			monitor := newSubscriptionQuotaMonitor(m, func(context.Context, *coreauth.Auth) ([]byte, error) { calls++; return []byte(body), nil })
+			monitor.routable = func(string) bool { return routable }
+			now := time.Now()
+			monitor.check(context.Background(), now)
+			if calls != 0 {
+				t.Fatal("probed before the seat had models to cool")
+			}
+			routable = true
+			monitor.check(context.Background(), now)
+			monitor.check(context.Background(), now.Add(time.Hour))
+			if calls != 1 {
+				t.Fatalf("startup probes = %d, want 1", calls)
+			}
+			if _, err := m.ForceRefreshAuth(context.Background(), t.Name()); err != nil {
+				t.Fatal(err)
+			}
+			monitor.check(context.Background(), now.Add(2*time.Hour))
+			if calls != 1 {
+				t.Fatal("a routine token renewal triggered a probe")
+			}
+			body = tc.exhausted
+			current, _ := m.GetByID(t.Name())
+			current.Metadata["access_token"], current.Metadata["refresh_token"] = "access-3", "refresh-3"
+			if _, err := m.Update(context.Background(), current); err != nil {
+				t.Fatal(err)
+			}
+			monitor.check(context.Background(), now.Add(3*time.Hour))
+			a, _ := m.GetByID(t.Name())
+			if calls != 2 || !a.Quota.Exceeded || a.Quota.NextRecoverAt.Unix() != reset.Unix() {
+				t.Fatalf("after a new sign-in: calls=%d quota=%+v", calls, a.Quota)
+			}
+		})
+	}
+}

@@ -212,8 +212,8 @@ func TestCredentialQuotaObservation(t *testing.T) {
 				if r.URL.Path == "/v1internal:loadCodeAssist" {
 					body = `{"paidTier":{"id":"g1-pro-tier","secret":"sensitive"}}`
 				}
-				if tc.provider == "claude" && r.URL.RawQuery != "" {
-					t.Fatal("display usage must include spend")
+				if tc.provider == "claude" && r.URL.RawQuery != "cedar_ember=1" {
+					t.Error("one Claude read must carry usage, spend and reset grants")
 				}
 				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
 			})
@@ -595,7 +595,7 @@ func TestRefreshAuthFilesV8ReconcilesCooledSubscriptionQuota(t *testing.T) {
 	}
 }
 
-func TestObserveSubscriptionQuota401TerminalRefreshReturnsBadGateway(t *testing.T) {
+func TestObserveSubscriptionQuota401TerminalRefreshRequiresSignIn(t *testing.T) {
 	m := coreauth.NewManager(nil, nil, nil)
 	exec := &failingRefreshManagementExecutor{
 		provider: "codex",
@@ -627,8 +627,8 @@ func TestObserveSubscriptionQuota401TerminalRefreshReturnsBadGateway(t *testing.
 	})
 
 	rec := requestObservation(t, h, a.EnsureIndex(), rt)
-	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), `"upstream_status":401`) {
-		t.Fatalf("expected 502 with upstream_status=401, got %d %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"error":"sign_in_required"`) {
+		t.Fatalf("expected 400 sign_in_required, got %d %s", rec.Code, rec.Body.String())
 	}
 	stored, _ := m.GetByID(a.ID)
 	if !stored.RequiresSignIn {
@@ -878,16 +878,13 @@ func TestSubscriptionQuota401HonorsTransientRefreshBackoff(t *testing.T) {
 	}
 	h := NewHandlerWithoutConfigFilePath(&config.Config{}, m)
 	var usageCalls atomic.Int32
-	secondSaw401 := make(chan struct{})
 	rt := subscriptionTransport(func(*http.Request) (*http.Response, error) {
-		if usageCalls.Add(1) == 2 {
-			close(secondSaw401)
-		}
+		usageCalls.Add(1)
 		return &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`))}, nil
 	})
 
-	// Launch two concurrent quota 401 requests: first holds the refresh lock inside exec.Refresh,
-	// second hits 401 and blocks on the refresh lock until release, then must honor backoff.
+	// The first request holds the refresh lock inside exec.Refresh. A second one
+	// joins that read instead of sending its own, and both honor the backoff.
 	var wg sync.WaitGroup
 	wg.Add(2)
 	rec1 := httptest.NewRecorder()
@@ -911,11 +908,10 @@ func TestSubscriptionQuota401HonorsTransientRefreshBackoff(t *testing.T) {
 		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), "cliproxy.roundtripper", http.RoundTripper(rt)))
 		h.ObserveSubscriptionQuota(c)
 	}()
-	<-secondSaw401
 	select {
 	case <-secondDone:
-		t.Fatal("second caller completed before first caller released the refresh lock")
-	default:
+		t.Fatal("second caller completed before the shared read did")
+	case <-time.After(20 * time.Millisecond):
 	}
 	close(release)
 	wg.Wait()
@@ -925,8 +921,8 @@ func TestSubscriptionQuota401HonorsTransientRefreshBackoff(t *testing.T) {
 	if rec1.Code != http.StatusBadGateway || rec2.Code != http.StatusBadGateway || rec3.Code != http.StatusBadGateway {
 		t.Fatalf("expected 502 on all three transient failures: %d %d %d", rec1.Code, rec2.Code, rec3.Code)
 	}
-	if exec.refreshCnt.Load() != 1 {
-		t.Fatalf("refreshCnt = %d, want 1 (subsequent/concurrent callers bypassed transient backoff)", exec.refreshCnt.Load())
+	if exec.refreshCnt.Load() != 1 || usageCalls.Load() != 1 {
+		t.Fatalf("refreshes=%d reads=%d, want 1/1 (callers bypassed the shared read or its backoff)", exec.refreshCnt.Load(), usageCalls.Load())
 	}
 }
 

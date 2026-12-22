@@ -440,7 +440,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		}
 		// Validate file snapshot freshness under the per-auth mutation gate
 		// without holding m.mu across filesystem I/O.
-		if !auth.FileSnapshotMatchesDisk() {
+		if !auth.FileSnapshotMatchesDisk() || m.carriesSpentGrant(auth) {
 			m.mu.RLock()
 			current := m.auths[auth.ID].Clone()
 			m.mu.RUnlock()
@@ -550,6 +550,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	// Quota-read fencing is process-owned state, never a field supplied by
 	// token-file reloads, refresh results, or management updates.
 	auth.subscriptionQuotaRevision = existing.subscriptionQuotaRevision
+	auth.subscriptionResetAt = existing.subscriptionResetAt
 	if auth.Provider == "copilot" {
 		// Entitlement belongs to the GitHub grant and is changed by quota observations.
 		if existing.CopilotChatDisabled() && authRefreshToken(existing) == authRefreshToken(auth) && authRefreshToken(auth) != "" {
@@ -794,6 +795,9 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		}
 		// Ordinary persistence failures remain non-fatal, but never silent.
 		log.WithFields(log.Fields{"auth_id": auth.ID, "credential": auth.ID, "provider": auth.Provider}).Warnf("failed to persist updated auth %s (%s): %v", auth.Provider, auth.ID, errPersist)
+		if mode == updateModeRefresh && authRefreshToken(auth) != authRefreshToken(existing) {
+			m.keepUnsavedGrant(auth, authRefreshToken(existing))
+		}
 	}
 	if scopedCodex && CodexEffectiveAccountID(auth) != expectedCodexAcct {
 		m.mu.Unlock()
@@ -956,6 +960,7 @@ func (m *Manager) RemoveIf(ctx context.Context, id string, predicate func(*Auth)
 	}
 	m.structuralEpoch.Add(1)
 	m.queueRefreshUnschedule(id)
+	m.subscriptionReads.Delete(id)
 	m.invalidateSessionAffinity(id)
 
 	if provider != "" {

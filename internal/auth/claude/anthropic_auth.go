@@ -43,6 +43,7 @@ const (
 	claudeRefreshMaxBackoff       = 5 * time.Minute
 	claudeRefreshTimeout          = 30 * time.Second
 	claudeRefreshHandshakeTimeout = 10 * time.Second
+	claudeLoginInspectTimeout     = 15 * time.Second
 )
 
 var (
@@ -309,8 +310,11 @@ func (o *ClaudeAuth) FetchOAuthRoles(ctx context.Context, accessToken string) (j
 // inspectOAuthAccount replays the login companion control-plane calls the native
 // client makes within roughly 500ms of a successful token exchange: the account
 // profile lookup followed by the claude_cli roles lookup. Both are advisory, so
-// failures are logged and never fail the surrounding login.
+// failures are logged and never fail the surrounding login. They are bounded
+// because the new grant is not saved until they return.
 func (o *ClaudeAuth) inspectOAuthAccount(ctx context.Context, accessToken string) *OAuthProfile {
+	ctx, cancel := context.WithTimeout(ctx, claudeLoginInspectTimeout)
+	defer cancel()
 	profile, errProfile := o.FetchOAuthProfile(ctx, accessToken)
 	if errProfile != nil {
 		log.Warnf("fetch Claude OAuth profile after token exchange: %v", errProfile)
@@ -605,21 +609,13 @@ func (o *ClaudeAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken
 	if strings.TrimSpace(tokenResp.RefreshToken) == "" {
 		tokenResp.RefreshToken = refreshToken
 	}
-	tokenData := &ClaudeTokenData{
+	// The refresh token was just rotated and exists only in memory. Return at once
+	// so the caller can save it; account identity is resolved separately, on demand.
+	return &ClaudeTokenData{
 		AccessToken:  tokenResp.AccessToken,
 		RefreshToken: tokenResp.RefreshToken,
 		Expire:       time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
-	}
-	profile, errProfile := o.FetchOAuthProfile(ctx, tokenResp.AccessToken)
-	if errProfile != nil {
-		log.Warnf("fetch Claude OAuth profile after refresh: %s", logging.SafeErrorDiagnostic(errProfile))
-		return tokenData, nil
-	}
-	tokenData.Email = profile.Account.Email
-	tokenData.AccountUUID = profile.Account.UUID
-	tokenData.OrganizationUUID = profile.Organization.UUID
-	tokenData.OrganizationName = profile.Organization.Name
-	return tokenData, nil
+	}, nil
 }
 
 // CreateTokenStorage creates a new ClaudeTokenStorage from auth bundle and user info.

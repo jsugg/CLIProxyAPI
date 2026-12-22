@@ -396,6 +396,9 @@ func (s *Service) Shutdown(ctx context.Context) error {
 				}
 			}
 		}
+		// Background refreshes had the drain time to finish, and requests served
+		// while draining can no longer start new ones.
+		s.waitForRefreshes(ctx)
 
 		if s.pluginHost != nil {
 			sdktranslator.SetPluginHooks(nil)
@@ -426,6 +429,15 @@ func (s *Service) Shutdown(ctx context.Context) error {
 		usage.StopDefault()
 	})
 	return shutdownErr
+}
+
+func (s *Service) waitForRefreshes(ctx context.Context) {
+	if s.coreManager == nil {
+		return
+	}
+	if errWait := s.coreManager.WaitForRefreshes(ctx); errWait != nil {
+		log.Warnf("shutdown before a credential refresh finished; that account may need a new sign-in: %v", errWait)
+	}
 }
 
 func (s *Service) ensureAuthDir() error {
