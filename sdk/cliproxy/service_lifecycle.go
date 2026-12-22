@@ -352,7 +352,6 @@ func (s *Service) Shutdown(ctx context.Context) error {
 		}
 		if s.coreManager != nil {
 			s.coreManager.StopAutoRefresh()
-			s.waitForRefreshes(ctx)
 		}
 		if watcher := s.currentWatcher(); watcher != nil {
 			if err := watcher.Stop(); err != nil {
@@ -397,7 +396,8 @@ func (s *Service) Shutdown(ctx context.Context) error {
 				}
 			}
 		}
-		// Requests served while draining can start refreshes of their own.
+		// Background refreshes had the drain time to finish, and requests served
+		// while draining can no longer start new ones.
 		s.waitForRefreshes(ctx)
 
 		if s.pluginHost != nil {
