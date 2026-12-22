@@ -243,6 +243,9 @@ func TestExchangeCodeForTokensSurvivesCompanionLookupFailure(t *testing.T) {
 						"organization":{"uuid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Token Org"}
 					}`), nil
 				}
+				if _, bounded := req.Context().Deadline(); !bounded {
+					t.Errorf("%s can hold back an unsaved grant forever", req.URL.Path)
+				}
 				return &http.Response{
 					StatusCode: http.StatusServiceUnavailable,
 					Body:       io.NopCloser(strings.NewReader(`{"error":"unavailable"}`)),
@@ -401,7 +404,6 @@ func TestRefreshTokens_DeduplicatesConcurrentRefresh(t *testing.T) {
 	defer resetClaudeRefreshState()
 
 	var tokenCalls int32
-	var profileCalls int32
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
@@ -426,20 +428,10 @@ func TestRefreshTokens_DeduplicatesConcurrentRefresh(t *testing.T) {
 						Header:  make(http.Header),
 						Request: req,
 					}, nil
-				case ProfileURL:
-					atomic.AddInt32(&profileCalls, 1)
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Body: io.NopCloser(strings.NewReader(`{
-							"account":{"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email":"shared@example.com"},
-							"organization":{"uuid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Shared Org"}
-						}`)),
-						Header:  make(http.Header),
-						Request: req,
-					}, nil
 				default:
-					t.Fatalf("unexpected OAuth request URL %s", req.URL)
-					return nil, nil
+					// Any request here delays saving a token that exists only in memory.
+					t.Errorf("request to %s between rotation and save", req.URL)
+					return nil, errors.New("unexpected request")
 				}
 			}),
 		},
@@ -471,18 +463,12 @@ func TestRefreshTokens_DeduplicatesConcurrentRefresh(t *testing.T) {
 		if td == nil || td.AccessToken != "new-access" {
 			t.Fatalf("expected refreshed access token, got %#v", td)
 		}
-		if td.AccountUUID != "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" {
-			t.Fatalf("account UUID = %q, want OAuth response account", td.AccountUUID)
-		}
-		if td.OrganizationUUID != "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" || td.OrganizationName != "Shared Org" {
-			t.Fatalf("organization = %q/%q, want OAuth response organization", td.OrganizationUUID, td.OrganizationName)
+		if td.RefreshToken != "new-refresh" {
+			t.Fatalf("refresh token = %q, want the rotated one", td.RefreshToken)
 		}
 	}
 	if got := atomic.LoadInt32(&tokenCalls); got != 1 {
 		t.Fatalf("expected exactly 1 upstream refresh call, got %d", got)
-	}
-	if got := atomic.LoadInt32(&profileCalls); got != 1 {
-		t.Fatalf("expected exactly 1 OAuth profile call, got %d", got)
 	}
 }
 
@@ -528,16 +514,6 @@ func TestRefreshTokensUsesNative220ControlPlaneShape(t *testing.T) {
 						Header:     make(http.Header),
 						Request:    req,
 					}, nil
-				case ProfileURL:
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Body: io.NopCloser(strings.NewReader(`{
-							"account":{"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email":"shared@example.com"},
-							"organization":{"uuid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Shared Org"}
-						}`)),
-						Header:  make(http.Header),
-						Request: req,
-					}, nil
 				default:
 					t.Fatalf("unexpected OAuth request URL %s", req.URL)
 					return nil, nil
@@ -552,9 +528,6 @@ func TestRefreshTokensUsesNative220ControlPlaneShape(t *testing.T) {
 	}
 	if tokenData.RefreshToken != refreshToken {
 		t.Fatalf("refresh token fallback = %q, want original placeholder", tokenData.RefreshToken)
-	}
-	if tokenData.AccountUUID == "" || tokenData.Email == "" || tokenData.OrganizationUUID == "" {
-		t.Fatalf("profile identity was not populated: %#v", tokenData)
 	}
 }
 

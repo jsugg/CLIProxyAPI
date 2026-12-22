@@ -135,8 +135,13 @@ func (h *Handler) APICall(c *gin.Context) {
 
 	authIndex := firstNonEmptyString(body.AuthIndexSnake, body.AuthIndexCamel, body.AuthIndexPascal)
 	auth := h.authByIndex(authIndex)
-	reconcileQuota := auth != nil && requestProxyURL == "" && body.Data == "" && trustedSubscriptionUsageRequest(auth.Provider, method, urlStr)
-	reconcileQuota = reconcileQuota && trustedSubscriptionUsageHeaders(auth, body.Header) && c.GetBool(ConfigV8ContextKey)
+	v8 := c.GetBool(ConfigV8ContextKey)
+	if v8 && requestProxyURL == "" && body.Data == "" && h.sharedUsageRequest(auth, method, urlStr, body.Header) {
+		h.respondSharedUsage(c, auth)
+		return
+	}
+	claimedGrant, claimsReset := subscriptionResetClaim(auth, method, urlStr, body.Data)
+	claimsReset = claimsReset && v8
 
 	reqHeaders := body.Header
 	if reqHeaders == nil {
@@ -216,18 +221,14 @@ func (h *Handler) APICall(c *gin.Context) {
 		Timeout: defaultAPICallTimeout,
 	}
 	httpClient.Transport = h.apiCallTransport(auth, requestProxyURL)
-	if reconcileQuota {
-		httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		req.Header.Set("Cache-Control", "no-cache")
-		// Token resolution can renew a grant. Bind this read to the adopted version.
-		if current, ok := h.authManager.GetByID(auth.ID); ok {
-			auth = current
-			if auth.Provider == "copilot" {
-				reconcileQuota = copilotAuthorizationMatchesRefreshToken(current, req.Header.Get("Authorization"))
-			} else {
-				reconcileQuota = token == tokenValueForAuth(current)
-			}
-		}
+	var resetWindows []string
+	if claimsReset {
+		// Finish the claim even if the caller leaves, so its outcome is known. It
+		// can take effect without an answer, so readings from before it, or
+		// overlapping it, are dropped either way.
+		req = req.WithContext(context.WithoutCancel(req.Context()))
+		resetWindows = h.authManager.BeginSubscriptionReset(auth.ID, claimedGrant)
+		defer h.authManager.DropSubscriptionReading(auth.ID)
 	}
 
 	resp, errDo := httpClient.Do(req)
@@ -247,9 +248,9 @@ func (h *Handler) APICall(c *gin.Context) {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "failed to read response"})
 		return
 	}
-	if reconcileQuota && resp.StatusCode == http.StatusOK {
-		if _, errReconcile := h.authManager.ReconcileSubscriptionQuota(c.Request.Context(), auth, respBody); errReconcile != nil {
-			log.Warn("subscription quota reconciliation could not be saved")
+	if claimsReset && subscriptionResetConfirmed(auth.Provider, resp.StatusCode, respBody) {
+		if _, errReset := h.authManager.ApplySubscriptionReset(context.WithoutCancel(c.Request.Context()), auth.ID, resetWindows); errReset != nil {
+			log.Warn("claimed subscription reset could not be saved")
 		}
 	}
 

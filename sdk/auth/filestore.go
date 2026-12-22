@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -137,16 +138,14 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 				if jsonEqual(existing, raw) {
 					break
 				}
-				file, errOpen := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0o600)
-				if errOpen != nil {
-					return "", fmt.Errorf("auth filestore: open existing failed: %w", errOpen)
+				// The old refresh token may already be spent, so a failed or
+				// interrupted write must never leave a truncated credential.
+				target := path
+				if resolved, errResolve := filepath.EvalSymlinks(path); errResolve == nil {
+					target = resolved
 				}
-				if _, errWrite := file.Write(raw); errWrite != nil {
-					_ = file.Close()
+				if errWrite := codex.WriteJSONFileAtomic(target, auth.Metadata); errWrite != nil {
 					return "", fmt.Errorf("auth filestore: write existing failed: %w", errWrite)
-				}
-				if errClose := file.Close(); errClose != nil {
-					return "", fmt.Errorf("auth filestore: close existing failed: %w", errClose)
 				}
 			} else if os.IsNotExist(errRead) {
 				if errWrite := os.WriteFile(path, raw, 0o600); errWrite != nil {

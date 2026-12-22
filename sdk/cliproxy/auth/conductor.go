@@ -265,6 +265,10 @@ type Manager struct {
 	// per auth ID so concurrent refreshes, 401 recoveries, and preparations do
 	// not race the same credential.
 	refreshLocks sync.Map
+	// unsavedGrants holds, per credential ID, a renewal the store has not saved.
+	unsavedGrants sync.Map
+	// subscriptionReads holds one shared usage reading per credential ID.
+	subscriptionReads sync.Map
 	// homePrepareMu guards homePrepareFlights for coalescing concurrent Home
 	// snapshot preparations without reading or mutating local auth state.
 	homePrepareMu      sync.Mutex

@@ -185,7 +185,7 @@ retain the corresponding business operation's fields.
 | `/credentials/status` | PATCH | Change credential status. |
 | `/credentials/fields` | PATCH | Change credential fields. |
 | `/credentials/refresh` | POST | Refresh credentials. |
-| `/credentials/quota` | POST | Read one Claude, Codex, Copilot or Antigravity subscription by `auth_index`. Returns allowlisted usage and provider verification status. See [subscription quota recovery](subscription-quota-recovery.md). |
+| `/credentials/quota` | POST | Read one Claude, Codex, Copilot or Antigravity subscription by `auth_index`, shared between callers. Optional `refresh: true` asks for a new read. Returns allowlisted usage and provider verification status. See [subscription quota recovery](subscription-quota-recovery.md). |
 | `/credentials/verify` | POST | Run an operator-triggered, account-pinned inference verification using an isolated session and minimal 1-token prompt. |
 | `/oauth/import?provider=vertex` | POST | Import a Vertex service account using a multipart `file` upload. |
 | `/oauth/auth-url?provider=<provider>` | GET, POST | Start built-in or plugin OAuth (supports `name`/`auth_index` for targeted credential recovery and optional `verify` opt-in). |
@@ -266,7 +266,7 @@ access and refresh tokens. A successful start returns:
   "url": "https://auth.openai.com/api/accounts/authorize?...",
   "state": "<random-state>",
   "flow": "siwc_bind",
-  "expires_in": 300
+  "expires_in": 1800
 }
 ```
 
@@ -304,7 +304,7 @@ for the same credential return `409`. Missing targets return `404`; ineligible
 targets and incomplete callbacks return `400`. Deleting or replacing the target
 through the v8 credential API invalidates its pending binding. An old server
 returns `404` for the start endpoint; clients must not fall back to ordinary Codex
-login. Sessions are process-local, expire after five minutes, and do not survive
+login. Sessions are process-local, expire after 30 minutes, and do not survive
 restart; deployments with multiple independent instances require session affinity.
 
 Query local SIWC status for a Codex credential with `GET /v8/management/oauth/siwc/status?name=<name>` (or `?auth_index=<auth_index>`). The endpoint reads local credentials and runtime rejection state without triggering refresh or upstream verification requests, and returns `{"status": "off" | "valid" | "invalid"}`.
@@ -321,6 +321,7 @@ For Codex entries, `GET /credentials` includes these non-secret summary fields:
 | `access_token_expires_at` | optional RFC3339 string | Active access token expiration deadline, when available. |
 | `next_refresh_after` | optional RFC3339 string | Next scheduled automatic refresh check, when in the future. |
 | `requires_sign_in` | boolean | Automatic renewal failed with a terminal grant rejection and independent sign-in is required. |
+| `sign_in_required_since` | optional RFC3339 string | When the credential stopped being renewable, present with `requires_sign_in`. After a restart it is the expiry of the last access token. |
 | `renewal_state` | string | Renewal lifecycle state: `sign_in_required`, `expired_sign_in_required`, `retry_scheduled`, `awaiting_first_renewal`, or `renewal_verified`. |
 | `recovery_stage` | string | Post-login runtime adoption and verification stage: `sign_in_required`, `quota_blocked`, `loaded`, `inference_verified`, or `renewal_verified`. |
 | `adopted` | boolean | Whether the current credential version is loaded in the running auth manager. |

@@ -27,7 +27,7 @@ func TestFetchSubscriptionQuotaOnlyReadsUsage(t *testing.T) {
 			calls := 0
 			rt := subscriptionTransport(func(r *http.Request) (*http.Response, error) {
 				calls++
-				want := "https://api.anthropic.com/api/oauth/usage?skip_spend=1"
+				want := "https://api.anthropic.com/api/oauth/usage?cedar_ember=1"
 				wantAuth := "Bearer test-bearer"
 				if provider == "codex" {
 					want = "https://chatgpt.com/backend-api/wham/usage"

@@ -58,13 +58,6 @@ func TestClaudeRefreshDefersDuringMaintenanceWakeThenRenews(t *testing.T) {
 								Body:       io.NopCloser(strings.NewReader(`{"access_token":"claude-new-access","refresh_token":"claude-new-refresh","expires_in":28800}`)),
 								Request:    req,
 							}, nil
-						case ProfileURL:
-							return &http.Response{
-								StatusCode: http.StatusOK,
-								Header:     make(http.Header),
-								Body:       io.NopCloser(strings.NewReader(`{"account":{"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email":"user@example.com"},"organization":{"uuid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Example Org"}}`)),
-								Request:    req,
-							}, nil
 						default:
 							t.Fatalf("unexpected OAuth request URL %s", req.URL)
 							return nil, nil

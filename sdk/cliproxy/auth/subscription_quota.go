@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,8 +16,12 @@ import (
 )
 
 const (
-	copilotSubscriptionQuotaMaxResetDelay = 45 * 24 * time.Hour
+	subscriptionQuotaMaxResetDelay        = 45 * 24 * time.Hour
 	copilotSubscriptionQuotaFallbackDelay = 30 * time.Minute
+	// subscriptionResetSettleDelay ignores exhausted usage readings right after a
+	// claimed reset, in case the provider still reports the window it cleared.
+	// A real rejection during that time still cools the seat.
+	subscriptionResetSettleDelay = 2 * time.Minute
 )
 
 type copilotQuotaVerdict int
@@ -145,6 +150,17 @@ type subscriptionAvailability struct {
 	shared bool
 	models map[string]bool
 	claude bool
+	// extraResets are deadlines of exhausted limits that name no model. They
+	// cannot vouch for a cooldown that ends when they do.
+	extraResets []time.Time
+}
+
+// coversDeadline reports whether shared capacity explains a cooldown ending at
+// next, rather than an unmapped extra limit that is still exhausted.
+func (a subscriptionAvailability) coversDeadline(next time.Time) bool {
+	return !slices.ContainsFunc(a.extraResets, func(reset time.Time) bool {
+		return next.Sub(reset).Abs() <= time.Minute
+	})
 }
 
 func validSubscriptionPercent(n *float64) bool {
@@ -262,12 +278,139 @@ func subscriptionAvailabilityFromBody(provider string, body []byte, now time.Tim
 		result.shared = healthy(payload.Rate)
 		// Unknown resource-to-model mappings cannot prove that a model recovered.
 		for _, extra := range payload.Additional {
-			if !healthy(extra.Rate) {
+			if healthy(extra.Rate) {
+				continue
+			}
+			known := false
+			if extra.Rate != nil {
+				for _, w := range []*window{extra.Rate.Primary, extra.Rate.Secondary} {
+					if w != nil && w.Used != nil && *w.Used >= 100 && time.Unix(w.Reset, 0).After(now) {
+						result.extraResets = append(result.extraResets, time.Unix(w.Reset, 0))
+						known = true
+					}
+				}
+			}
+			if !known {
 				result.shared = false
 			}
 		}
 	}
 
+	return result
+}
+
+// subscriptionExhaustion holds the reset deadlines of limits a provider reports
+// as fully used. A limit without a credible deadline is left out: the seat stays
+// routable until the provider rejects a request.
+type subscriptionExhaustion struct {
+	shared time.Time
+	models map[string]time.Time
+}
+
+func subscriptionModelFamily(name string) string {
+	name = strings.ToLower(name)
+	for _, family := range []string{"fable", "opus", "sonnet"} {
+		if strings.Contains(name, family) {
+			return family
+		}
+	}
+	return ""
+}
+
+func subscriptionExhaustionFromBody(provider string, body []byte, now time.Time) subscriptionExhaustion {
+	result := subscriptionExhaustion{models: map[string]time.Time{}}
+	credible := func(reset time.Time) bool {
+		return reset.After(now) && reset.Sub(now) <= subscriptionQuotaMaxResetDelay
+	}
+	full := func(percent *float64) bool {
+		return percent != nil && !math.IsNaN(*percent) && !math.IsInf(*percent, 0) && *percent >= 100
+	}
+	switch provider {
+	case "claude":
+		var payload struct {
+			FiveHour *subscriptionUsageWindow `json:"five_hour"`
+			SevenDay *subscriptionUsageWindow `json:"seven_day"`
+			Opus     *subscriptionUsageWindow `json:"seven_day_opus"`
+			Sonnet   *subscriptionUsageWindow `json:"seven_day_sonnet"`
+			Fable    *subscriptionUsageWindow `json:"iguana_necktie"`
+			Limits   []struct {
+				Kind     string   `json:"kind"`
+				Percent  *float64 `json:"percent"`
+				ResetsAt string   `json:"resets_at"`
+				Scope    struct {
+					Model struct {
+						Name string `json:"display_name"`
+					} `json:"model"`
+				} `json:"scope"`
+			} `json:"limits"`
+			Extra struct {
+				Enabled bool `json:"is_enabled"`
+				Spent   bool `json:"spend_limit_reached"`
+			} `json:"extra_usage"`
+		}
+		// Paid extra usage keeps serving requests past every included limit.
+		if json.Unmarshal(body, &payload) != nil || payload.Extra.Enabled && !payload.Extra.Spent {
+			return result
+		}
+		add := func(family string, percent *float64, resetsAt string) {
+			reset, err := time.Parse(time.RFC3339Nano, resetsAt)
+			if err != nil || !full(percent) || !credible(reset) {
+				return
+			}
+			if family == "" {
+				if reset.After(result.shared) {
+					result.shared = reset
+				}
+			} else if reset.After(result.models[family]) {
+				result.models[family] = reset
+			}
+		}
+		for family, w := range map[string]*subscriptionUsageWindow{"opus": payload.Opus, "sonnet": payload.Sonnet, "fable": payload.Fable} {
+			// Dollar windows are credit balances, not limits.
+			if w != nil && w.LimitDollars == nil && w.UsedDollars == nil && w.RemainingDollars == nil {
+				add(family, w.Utilization, w.ResetsAt)
+			}
+		}
+		for _, w := range []*subscriptionUsageWindow{payload.FiveHour, payload.SevenDay} {
+			if w != nil {
+				add("", w.Utilization, w.ResetsAt)
+			}
+		}
+		for _, limit := range payload.Limits {
+			switch limit.Kind {
+			case "weekly_all":
+				add("", limit.Percent, limit.ResetsAt)
+			case "weekly_scoped":
+				if family := subscriptionModelFamily(limit.Scope.Model.Name); family != "" {
+					add(family, limit.Percent, limit.ResetsAt)
+				}
+			}
+		}
+	case "codex":
+		type window struct {
+			Used  *float64 `json:"used_percent"`
+			Reset int64    `json:"reset_at"`
+		}
+		var payload struct {
+			Rate struct {
+				Allowed   *bool   `json:"allowed"`
+				Reached   bool    `json:"limit_reached"`
+				Primary   *window `json:"primary_window"`
+				Secondary *window `json:"secondary_window"`
+			} `json:"rate_limit"`
+		}
+		// Credits can keep a plan at its limit usable, so the verdict comes first.
+		if json.Unmarshal(body, &payload) != nil || payload.Rate.Allowed == nil || *payload.Rate.Allowed || !payload.Rate.Reached {
+			return result
+		}
+		for _, w := range []*window{payload.Rate.Primary, payload.Rate.Secondary} {
+			if w != nil && full(w.Used) {
+				if reset := time.Unix(w.Reset, 0); credible(reset) && reset.After(result.shared) {
+					result.shared = reset
+				}
+			}
+		}
+	}
 	return result
 }
 
@@ -285,7 +428,7 @@ func (a subscriptionAvailability) allows(model string) bool {
 }
 
 func (a subscriptionAvailability) allowsModelQuota(model string, q QuotaState) bool {
-	if !a.allows(model) {
+	if !a.allows(model) || !a.coversDeadline(q.NextRecoverAt) {
 		return false
 	}
 	if !a.claude {
@@ -335,24 +478,37 @@ func subscriptionQuotaToken(a *Auth) string {
 	return authMetadataString(a, "access_token")
 }
 
-// SubscriptionQuotaNeedsRefresh excludes disabled credentials, API keys, and failures
-// a usage read cannot repair. Healthy credentials incur no background requests.
-func SubscriptionQuotaNeedsRefresh(a *Auth, now time.Time) bool {
+// subscriptionQuotaEligible excludes disabled credentials, API keys, forced
+// cooldowns, and failures a usage read cannot repair.
+func subscriptionQuotaEligible(a *Auth, now time.Time) bool {
 	if a == nil || a.Disabled || a.Status == StatusDisabled || a.RequiresSignIn || hasUnauthorizedAuthFailure(a) || (a.Provider != "claude" && a.Provider != "codex" && a.Provider != "copilot") || subscriptionQuotaToken(a) == "" || strings.TrimSpace(a.Attributes["api_key"]) != "" {
 		return false
 	}
-	if a.credQuotaForceUntil.After(now) || effectiveAuthForceUntil(a).After(now) || a.Attributes["base_url"] != "" {
+	return !a.credQuotaForceUntil.After(now) && !effectiveAuthForceUntil(a).After(now) && a.Attributes["base_url"] == ""
+}
+
+// ChatGPT subscription usage does not describe the separate SIWC grant.
+func subscriptionUsageCoversGrant(a *Auth) bool {
+	if a.Provider != "codex" {
+		return true
+	}
+	useSIWC, _ := parseBoolAny(a.Metadata["use_siwc"])
+	return !useSIWC
+}
+
+// SubscriptionQuotaNeedsRefresh reports whether a usage read could release a
+// cooldown. Healthy credentials incur no recurring background requests.
+func SubscriptionQuotaNeedsRefresh(a *Auth, now time.Time) bool {
+	if !subscriptionQuotaEligible(a, now) {
 		return false
 	}
 	if a.CopilotChatDisabled() {
 		return true
 	}
-	// ChatGPT subscription usage does not describe the separate SIWC grant.
-	if a.Provider == "codex" {
-		if useSIWC, _ := parseBoolAny(a.Metadata["use_siwc"]); useSIWC {
-			return false
-		}
-	}
+	return subscriptionUsageCoversGrant(a) && subscriptionQuotaCooled(a, now)
+}
+
+func subscriptionQuotaCooled(a *Auth, now time.Time) bool {
 	if subscriptionCredentialFailure(a) && isAuthActiveCooldown(a, now) {
 		return true
 	}
@@ -364,20 +520,12 @@ func SubscriptionQuotaNeedsRefresh(a *Auth, now time.Time) bool {
 	return false
 }
 
-// SubscriptionQuotaNeedsInitialProbe reports whether a Copilot OAuth credential
-// should be probed once after startup or credential replacement so already
-// exhausted seats are cooled before serving inference traffic.
+// SubscriptionQuotaNeedsInitialProbe reports whether an OAuth subscription should
+// be probed once after startup or credential replacement, so an exhausted seat is
+// cooled before it is offered inference traffic.
 func SubscriptionQuotaNeedsInitialProbe(a *Auth, now time.Time) bool {
-	if a == nil || a.Provider != "copilot" || a.Disabled || a.Status == StatusDisabled || a.RequiresSignIn || hasUnauthorizedAuthFailure(a) || subscriptionQuotaToken(a) == "" || strings.TrimSpace(a.Attributes["api_key"]) != "" || a.Attributes["base_url"] != "" {
-		return false
-	}
-	if QuotaCooldownDisabledForAuth(a) || a.credQuotaForceUntil.After(now) || effectiveAuthForceUntil(a).After(now) {
-		return false
-	}
-	if a.Quota.Exceeded && a.Quota.Reason == "credential_quota" && a.Quota.NextRecoverAt.After(now) {
-		return false
-	}
-	return true
+	return subscriptionQuotaEligible(a, now) && subscriptionUsageCoversGrant(a) && !QuotaCooldownDisabledForAuth(a) &&
+		!(a.Quota.Exceeded && a.Quota.Reason == "credential_quota" && a.Quota.NextRecoverAt.After(now))
 }
 
 func subscriptionCredentialFailure(a *Auth) bool {
@@ -568,8 +716,7 @@ func (m *Manager) ReconcileCredentialQuotaObservation(ctx context.Context, base 
 	now := time.Now()
 	var available subscriptionAvailability
 	var chatEnabled *bool
-	var exhausted bool
-	var resetAt time.Time
+	var exhausted subscriptionExhaustion
 	if base.Provider == "copilot" {
 		var usage copilotUsage
 		if json.Unmarshal(body, &usage) != nil {
@@ -578,9 +725,19 @@ func (m *Manager) ReconcileCredentialQuotaObservation(ctx context.Context, base 
 		chatEnabled = usage.ChatEnabled
 		verdict, reset := usage.quotaStatus()
 		available.shared = verdict == copilotQuotaAvailable
-		exhausted, resetAt = verdict == copilotQuotaExhausted, reset
+		if verdict == copilotQuotaExhausted {
+			exhausted.shared = now.Add(copilotSubscriptionQuotaFallbackDelay)
+			if reset.After(now) && reset.Sub(now) <= subscriptionQuotaMaxResetDelay {
+				exhausted.shared = reset
+			}
+		}
 	} else {
 		available = subscriptionAvailabilityFromBody(base.Provider, body, now)
+		exhausted = subscriptionExhaustionFromBody(base.Provider, body, now)
+	}
+	var registered []string
+	if len(exhausted.models) > 0 {
+		registered = modelsForRegisteredAuth(base.ID)
 	}
 	release := m.lockAuthMutation(base.ID)
 	defer release()
@@ -603,36 +760,45 @@ func (m *Manager) ReconcileCredentialQuotaObservation(ctx context.Context, base 
 		}
 		a.subscriptionQuotaRevision++
 	}
-	cooled := exhausted && !hasUnauthorizedAuthFailure(a) && !m.cooldownDisabledForAuth(a) && applyProactiveCopilotQuotaExhaustedLocked(a, resetAt, now, m.currentExecutionSeq())
 	recovered := available.shared && SubscriptionQuotaNeedsRefresh(a, now) && recoverSubscriptionQuotaLocked(a, available, now)
+	cooled := false
+	if subscriptionQuotaEligible(a, now) && subscriptionUsageCoversGrant(a) && !m.cooldownDisabledForAuth(a) && now.Sub(a.subscriptionResetAt) >= subscriptionResetSettleDelay {
+		cooled = applySubscriptionExhaustionLocked(a, exhausted, registered, now, m.currentExecutionSeq())
+	}
 	if !cooled && !recovered && !entitlementChanged {
 		m.mu.Unlock()
 		return false, nil
 	}
+	return recovered, m.publishSubscriptionQuotaLocked(ctx, a, now, release)
+}
+
+// publishSubscriptionQuotaLocked saves and publishes a changed cooldown. It is
+// called with m.mu and the credential's mutation gate held and releases both.
+func (m *Manager) publishSubscriptionQuotaLocked(ctx context.Context, a *Auth, now time.Time, release func()) error {
 	a.Generation++
 	a.UpdatedAt = now
 	snapshot := a.Clone()
 	err := m.persistLocked(ctx, a)
 	m.mu.Unlock()
 	release()
-	models, epoch := registry.GetGlobalRegistry().GetModelsAndEpochForClient(base.ID)
+	models, epoch := registry.GetGlobalRegistry().GetModelsAndEpochForClient(snapshot.ID)
 	projections := make([]registry.ClientModelProjection, 0, len(models))
 	for _, model := range models {
 		if model != nil {
 			projections = append(projections, m.clientModelProjectionForAuth(snapshot, model.ID, now))
 		}
 	}
-	registry.GetGlobalRegistry().ApplyClientModelProjections(base.ID, epoch, snapshot.Generation, projections)
+	registry.GetGlobalRegistry().ApplyClientModelProjections(snapshot.ID, epoch, snapshot.Generation, projections)
 	if m.scheduler != nil {
 		m.scheduler.upsertAuth(snapshot)
 	}
 	m.persistCooldownStates(context.Background())
-	return recovered, err
+	return err
 }
 
 func recoverSubscriptionQuotaLocked(a *Auth, available subscriptionAvailability, now time.Time) bool {
 	changed := false
-	if subscriptionCredentialFailure(a) && (a.Quota.Reason == "credential_quota" || len(a.ModelStates) == 0) {
+	if available.coversDeadline(a.Quota.NextRecoverAt) && subscriptionCredentialFailure(a) && (a.Quota.Reason == "credential_quota" || len(a.ModelStates) == 0) {
 		applyCooldownFields(&a.Quota, QuotaState{})
 		a.credQuotaForceUntil = time.Time{}
 		a.Unavailable = false
@@ -671,14 +837,50 @@ func recoverSubscriptionQuotaLocked(a *Auth, available subscriptionAvailability,
 	return true
 }
 
-func applyProactiveCopilotQuotaExhaustedLocked(a *Auth, resetAt, now time.Time, cooldownSeq uint64) bool {
-	next := now.Add(copilotSubscriptionQuotaFallbackDelay).Round(0)
-	if !resetAt.IsZero() {
-		delay := resetAt.Sub(now)
-		if delay > 0 && delay <= copilotSubscriptionQuotaMaxResetDelay {
-			next = resetAt.UTC().Round(0)
+// applySubscriptionExhaustionLocked cools what a usage reading reports as fully
+// used until the provider's own reset. It only extends cooldowns, and keeps a
+// model-scoped limit off the seat's other models.
+func applySubscriptionExhaustionLocked(a *Auth, exhausted subscriptionExhaustion, registered []string, now time.Time, cooldownSeq uint64) bool {
+	changed := false
+	if len(exhausted.models) > 0 {
+		models := registered
+		for model := range a.ModelStates {
+			models = append(models, model)
+		}
+		for _, model := range models {
+			reset := exhausted.models[subscriptionModelFamily(model)].UTC().Round(0)
+			if !reset.After(now) {
+				continue
+			}
+			state := ensureModelState(a, model)
+			if state == nil || state.Status == StatusDisabled || state.credentialQuotaPropagated ||
+				isModelStateActiveCooldown(state, now) && !state.NextRetryAfter.Before(reset) {
+				continue
+			}
+			state.Unavailable = true
+			state.Status = StatusError
+			state.StatusMessage = "quota_exceeded"
+			state.LastError = &Error{HTTPStatus: http.StatusTooManyRequests, Message: "subscription model limit exhausted"}
+			state.NextRetryAfter = reset
+			applyCooldownFields(&state.Quota, QuotaState{Exceeded: true, Reason: "quota", NextRecoverAt: reset, BackoffLevel: state.Quota.BackoffLevel})
+			state.UpdatedAt = now
+			state.cooldownRecordedSeq = cooldownSeq
+			changed = true
+		}
+		if changed {
+			updateAggregatedAvailability(a, now)
 		}
 	}
+	if !exhausted.shared.IsZero() && applySharedSubscriptionExhaustionLocked(a, exhausted.shared.UTC().Round(0), now, cooldownSeq) {
+		changed = true
+	}
+	if changed {
+		a.subscriptionQuotaRevision++
+	}
+	return changed
+}
+
+func applySharedSubscriptionExhaustionLocked(a *Auth, next, now time.Time, cooldownSeq uint64) bool {
 	prevAuthCredActive := a.Quota.Exceeded && a.Quota.Reason == "credential_quota" && a.Quota.NextRecoverAt.After(now)
 	prevAuthCredRecoverAt := a.Quota.NextRecoverAt
 	if prevAuthCredActive && !prevAuthCredRecoverAt.Before(next) {
@@ -688,10 +890,10 @@ func applyProactiveCopilotQuotaExhaustedLocked(a *Auth, resetAt, now time.Time, 
 	a.Unavailable = true
 	a.Status = StatusError
 	a.StatusMessage = "quota_exceeded"
-	a.LastError = &Error{
-		Code:       ErrorCodeCredentialQuota,
-		HTTPStatus: http.StatusPaymentRequired,
-		Message:    "copilot monthly quota exhausted",
+	a.LastError = &Error{Code: ErrorCodeCredentialQuota, HTTPStatus: http.StatusTooManyRequests, Message: "subscription limit exhausted"}
+	if a.Provider == "copilot" {
+		a.LastError.HTTPStatus = http.StatusPaymentRequired
+		a.LastError.Message = "copilot monthly quota exhausted"
 	}
 	applyCooldownFields(&a.Quota, QuotaState{
 		Exceeded:      true,
@@ -708,6 +910,38 @@ func applyProactiveCopilotQuotaExhaustedLocked(a *Auth, resetAt, now time.Time, 
 			otherState.cooldownRecordedSeq = cooldownSeq
 		}
 	}
-	a.subscriptionQuotaRevision++
 	return true
+}
+
+// ApplySubscriptionReset releases the quota cooldowns covered by a reset the
+// provider confirmed. windows lists the usage windows that reset clears; nil
+// means unknown and covers all of them, since a limit that still applies is
+// restored by the next rejection. Usage read before the reset can no longer
+// change the seat's state.
+func (m *Manager) ApplySubscriptionReset(ctx context.Context, id string, windows []string) (bool, error) {
+	if m == nil || m.HomeEnabled() {
+		return false, nil
+	}
+	now := time.Now()
+	release := m.lockAuthMutation(id)
+	defer release()
+	m.mu.Lock()
+	a := m.auths[id]
+	if a == nil {
+		m.mu.Unlock()
+		return false, nil
+	}
+	a.subscriptionQuotaRevision++
+	a.subscriptionResetAt = now
+	weekly := windows == nil || slices.Contains(windows, "seven_day")
+	scoped := weekly || slices.Contains(windows, "seven_day_overage_included")
+	// A cooldown longer than the session window belongs to the weekly limit.
+	shared := weekly || slices.Contains(windows, "five_hour") && a.Quota.NextRecoverAt.Sub(now) <= 5*time.Hour
+	credentialCooled := a.Quota.Exceeded && a.Quota.Reason == "credential_quota" && a.Quota.NextRecoverAt.After(now)
+	available := subscriptionAvailability{shared: true, claude: a.Provider == "claude", models: map[string]bool{"fable": scoped, "opus": scoped, "sonnet": scoped}}
+	if credentialCooled && !shared || !SubscriptionQuotaNeedsRefresh(a, now) || !recoverSubscriptionQuotaLocked(a, available, now) {
+		m.mu.Unlock()
+		return false, nil
+	}
+	return true, m.publishSubscriptionQuotaLocked(ctx, a, now, release)
 }

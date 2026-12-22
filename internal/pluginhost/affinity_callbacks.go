@@ -49,7 +49,8 @@ func (h *Host) callHostAffinityLookup(ctx context.Context, request []byte) ([]by
 
 	auth.EnsureIndex()
 	disabled := auth.Disabled || auth.Status == coreauth.StatusDisabled
-	unavailable := auth.Unavailable || auth.Status == coreauth.StatusError
+	// Another model's cooldown says nothing about the one this session uses.
+	unavailable := !auth.CanServeAnyModel([]string{req.Model}, now)
 
 	return marshalRPCResult(pluginapi.HostAffinityLookupResponse{
 		Status:      pluginapi.HostAffinityStatusBound,

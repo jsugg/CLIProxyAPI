@@ -517,6 +517,29 @@ func isPersistentAuthFailure(auth *coreauth.Auth, now time.Time) bool {
 	return false
 }
 
+func seatServesRegisteredModel(auth *coreauth.Auth, now time.Time) bool {
+	if auth.Disabled || auth.Status == coreauth.StatusDisabled || isPersistentAuthFailure(auth, now) {
+		return false
+	}
+	registered := registry.GetGlobalRegistry().GetModelsForClient(auth.ID)
+	models := make([]string, 0, len(registered))
+	for _, model := range registered {
+		if model != nil {
+			models = append(models, model.ID)
+		}
+	}
+	return auth.CanServeAnyModel(models, now)
+}
+
+// seatRecoveryStage reports quota_blocked only when no registered model is left.
+func seatRecoveryStage(auth *coreauth.Auth, now time.Time) string {
+	stage := auth.RecoveryStageAt(now)
+	if stage == coreauth.RecoveryStageQuotaBlocked && seatServesRegisteredModel(auth, now) {
+		stage = auth.RecoveryStage(false)
+	}
+	return stage
+}
+
 func isModelStateBlocked(state *coreauth.ModelState, now time.Time) bool {
 	if state == nil {
 		return false
@@ -669,6 +692,11 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		name = auth.ID
 	}
 	unavailable, status, statusMessage, nextRetryAfter := reconcileAuthFileCooldownState(auth, time.Now().UTC())
+	// Model states exist only for models that were tried, so a seat whose tried
+	// models are all cooling can still serve the rest of its catalog.
+	if quota.v8 && (unavailable || status == coreauth.StatusError) && seatServesRegisteredModel(auth, time.Now()) {
+		unavailable, status, statusMessage, nextRetryAfter = false, coreauth.StatusActive, "", time.Time{}
+	}
 	entry := gin.H{
 		"id":             auth.ID,
 		"auth_index":     auth.Index,
@@ -828,7 +856,7 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 			entry["status_message"] = coreauth.SanitizeRenewalMessage(statusMessage)
 		}
 		entry["renewal_state"] = auth.RenewalStateAt(nowUTC)
-		recoveryStage := auth.RecoveryStageAt(nowUTC)
+		recoveryStage := seatRecoveryStage(auth, nowUTC)
 		entry["recovery_stage"] = recoveryStage
 		entry["quota_blocked"] = recoveryStage == coreauth.RecoveryStageQuotaBlocked
 		entry["adopted"] = !auth.AdoptedAt.IsZero() || auth.CredentialVersion > 0
@@ -851,6 +879,7 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 			}
 		}
 		if auth.RequiresSignIn {
+			entry["sign_in_required_since"] = auth.SignInRequiredSince().UTC().Format(time.RFC3339)
 			entry["next_action"] = "sign_in"
 			entry["recovery_hint"] = "Re-authenticate this account on this proxy instance via OAuth login; signing in on another machine or a client's separate direct login does not update this instance."
 			event := gin.H{
