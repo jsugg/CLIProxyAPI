@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"sort"
@@ -38,6 +39,45 @@ import (
 )
 
 const oauthCallbackSuccessHTML = `<html><head><meta charset="utf-8"><title>Authentication successful</title><script>setTimeout(function(){window.close();},5000);</script></head><body><h1>Authentication successful!</h1><p>You can close this window.</p><p>This window will close automatically in 5 seconds.</p></body></html>`
+
+const oauthCallbackFailureHTML = `<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Sign-in not completed</title></head><body><h1>Sign-in not completed</h1><p>%s</p></body></html>`
+
+// receiveOAuthCallback hands a provider redirect to the waiting sign-in and tells
+// the person whether it was accepted.
+func (s *Server) receiveOAuthCallback(c *gin.Context, provider string) {
+	c.Header("Cache-Control", "no-store")
+	state := c.Query("state")
+	errStr := c.Query("error")
+	if errStr == "" {
+		errStr = c.Query("error_description")
+	}
+	cfg := s.getConfig()
+	if cfg == nil {
+		respondOAuthCallbackFailure(c, http.StatusServiceUnavailable, "The server is not ready. Try again.")
+		return
+	}
+	if _, errWrite := managementHandlers.WriteOAuthCallbackFileForPendingSession(cfg.AuthDir, provider, state, c.Query("code"), errStr); errWrite != nil {
+		if errors.Is(errWrite, managementHandlers.ErrSIWCCallbackRequiresV8) {
+			c.JSON(http.StatusConflict, gin.H{"error": "SIWC callbacks require /v8/management/oauth/callback"})
+			return
+		}
+		respondOAuthCallbackFailure(c, http.StatusConflict, managementHandlers.OAuthCallbackFailureMessage(state))
+		return
+	}
+	respondOAuthCallback(c, errStr)
+}
+
+func respondOAuthCallback(c *gin.Context, providerError string) {
+	if providerError != "" {
+		respondOAuthCallbackFailure(c, http.StatusOK, "The provider did not approve this sign-in. Start a new sign-in.")
+		return
+	}
+	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(oauthCallbackSuccessHTML))
+}
+
+func respondOAuthCallbackFailure(c *gin.Context, status int, message string) {
+	c.Data(status, "text/html; charset=utf-8", fmt.Appendf(nil, oauthCallbackFailureHTML, html.EscapeString(message)))
+}
 
 const codexAlphaSearchSourceFormat = "codex-alpha-search"
 
@@ -170,56 +210,9 @@ func (s *Server) setupRoutes() {
 	// OAuth callback endpoints (reuse main server port)
 	// These endpoints receive provider redirects and persist
 	// the short-lived code/state for the waiting goroutine.
-	s.engine.GET("/anthropic/callback", func(c *gin.Context) {
-		code := c.Query("code")
-		state := c.Query("state")
-		errStr := c.Query("error")
-		if errStr == "" {
-			errStr = c.Query("error_description")
-		}
-		if state != "" {
-			if cfg := s.getConfig(); cfg != nil {
-				_, _ = managementHandlers.WriteOAuthCallbackFileForPendingSession(cfg.AuthDir, "anthropic", state, code, errStr)
-			}
-		}
-		c.Header("Content-Type", "text/html; charset=utf-8")
-		c.String(http.StatusOK, oauthCallbackSuccessHTML)
-	})
-
-	s.engine.GET("/codex/callback", func(c *gin.Context) {
-		code := c.Query("code")
-		state := c.Query("state")
-		errStr := c.Query("error")
-		if errStr == "" {
-			errStr = c.Query("error_description")
-		}
-		if state != "" {
-			if cfg := s.getConfig(); cfg != nil {
-				if _, errWrite := managementHandlers.WriteOAuthCallbackFileForPendingSession(cfg.AuthDir, "codex", state, code, errStr); errors.Is(errWrite, managementHandlers.ErrSIWCCallbackRequiresV8) {
-					c.JSON(http.StatusConflict, gin.H{"error": "SIWC callbacks require /v8/management/oauth/callback"})
-					return
-				}
-			}
-		}
-		c.Header("Content-Type", "text/html; charset=utf-8")
-		c.String(http.StatusOK, oauthCallbackSuccessHTML)
-	})
-
-	s.engine.GET("/antigravity/callback", func(c *gin.Context) {
-		code := c.Query("code")
-		state := c.Query("state")
-		errStr := c.Query("error")
-		if errStr == "" {
-			errStr = c.Query("error_description")
-		}
-		if state != "" {
-			if cfg := s.getConfig(); cfg != nil {
-				_, _ = managementHandlers.WriteOAuthCallbackFileForPendingSession(cfg.AuthDir, "antigravity", state, code, errStr)
-			}
-		}
-		c.Header("Content-Type", "text/html; charset=utf-8")
-		c.String(http.StatusOK, oauthCallbackSuccessHTML)
-	})
+	for _, provider := range []string{"anthropic", "codex", "antigravity"} {
+		s.engine.GET("/"+provider+"/callback", func(c *gin.Context) { s.receiveOAuthCallback(c, provider) })
+	}
 
 	devinCallbackHandler := func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
@@ -239,11 +232,10 @@ func (s *Server) setupRoutes() {
 			authDir = cfg.AuthDir
 		}
 		if _, errWrite := managementHandlers.WriteOAuthCallbackFileForPendingSession(authDir, "devin", state, code, errStr); errWrite != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid or expired OAuth callback"})
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid or expired OAuth callback", "message": managementHandlers.OAuthCallbackFailureMessage(state)})
 			return
 		}
-		c.Header("Content-Type", "text/html; charset=utf-8")
-		c.String(http.StatusOK, oauthCallbackSuccessHTML)
+		respondOAuthCallback(c, errStr)
 	}
 
 	s.engine.GET("/callback", devinCallbackHandler)

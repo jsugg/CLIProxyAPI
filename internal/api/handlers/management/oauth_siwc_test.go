@@ -152,7 +152,7 @@ func (f *siwcFixture) start(t *testing.T) (string, *siwcBindSession) {
 	if errJSON := json.Unmarshal(w.Body.Bytes(), &response); errJSON != nil {
 		t.Fatal(errJSON)
 	}
-	if response.Flow != "siwc_bind" || response.ExpiresIn != 300 {
+	if response.Flow != "siwc_bind" || response.ExpiresIn != 1800 {
 		t.Fatalf("unexpected response: %s", w.Body.String())
 	}
 	u, errURL := url.Parse(response.URL)

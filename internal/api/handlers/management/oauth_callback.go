@@ -89,7 +89,7 @@ func (h *Handler) handleOAuthCallback(c *gin.Context, req oauthCallbackRequest) 
 
 	sessionProvider, sessionStatus, isPlugin, _, completed, ok := GetOAuthSessionDetails(state)
 	if !ok {
-		c.JSON(http.StatusNotFound, gin.H{"status": "error", "error": "unknown or expired state"})
+		c.JSON(http.StatusNotFound, gin.H{"status": "error", "error": "unknown or expired state", "message": oauthExpiredMessage})
 		return
 	}
 	if completed {

@@ -23,7 +23,7 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-const siwcBindTTL = 5 * time.Minute
+const siwcBindTTL = oauthSessionTTL
 
 type siwcOAuthService interface {
 	GenerateSIWCAuthURL(state, nonce, deviceID, redirectURI string, pkce *codex.PKCECodes) (string, error)
@@ -390,7 +390,7 @@ func (h *Handler) handleOAuthCallbackV8(c *gin.Context, req siwcCallbackRequest)
 		}
 	}
 	if flow.owner != h {
-		c.JSON(http.StatusNotFound, gin.H{"status": "error", "error": "unknown or expired state"})
+		c.JSON(http.StatusNotFound, gin.H{"status": "error", "error": "unknown or expired state", "message": oauthExpiredMessage})
 		return
 	}
 	if provider := strings.TrimSpace(req.Provider); provider != "" {

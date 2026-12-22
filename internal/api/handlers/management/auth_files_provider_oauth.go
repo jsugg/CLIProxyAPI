@@ -168,7 +168,7 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 					return nil, errOAuthSessionNotPending
 				}
 				if time.Now().After(deadline) {
-					SetOAuthSessionError(state, "Timeout waiting for OAuth callback")
+					SetOAuthSessionError(state, oauthTimeoutMessage)
 					return nil, fmt.Errorf("timeout waiting for OAuth callback")
 				}
 				data, errRead := os.ReadFile(path)
@@ -183,8 +183,7 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 		}
 
 		fmt.Println("Waiting for authentication callback...")
-		// Wait up to 5 minutes
-		resultMap, errWait := waitForFile(waitFile, 5*time.Minute)
+		resultMap, errWait := waitForFile(waitFile, oauthCallbackWait)
 		if errWait != nil {
 			if errors.Is(errWait, errOAuthSessionNotPending) {
 				return
@@ -322,7 +321,7 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 
 		// Wait for callback file
 		waitFile := filepath.Join(cfg.AuthDir, fmt.Sprintf(".oauth-codex-%s.oauth", state))
-		deadline := time.Now().Add(5 * time.Minute)
+		deadline := time.Now().Add(oauthCallbackWait)
 		var code string
 		for {
 			if !IsOAuthSessionPending(state, "codex") {
@@ -331,7 +330,7 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 			if time.Now().After(deadline) {
 				authErr := codex.NewAuthenticationError(codex.ErrCallbackTimeout, fmt.Errorf("timeout waiting for OAuth callback"))
 				log.Error(codex.GetUserFriendlyMessage(authErr))
-				SetOAuthSessionError(state, "Timeout waiting for OAuth callback")
+				SetOAuthSessionError(state, oauthTimeoutMessage)
 				return
 			}
 			if data, errR := os.ReadFile(waitFile); errR == nil {
@@ -778,7 +777,7 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 		}
 
 		waitFile := filepath.Join(cfg.AuthDir, fmt.Sprintf(".oauth-antigravity-%s.oauth", state))
-		deadline := time.Now().Add(5 * time.Minute)
+		deadline := time.Now().Add(oauthCallbackWait)
 		var authCode string
 		for {
 			if !IsOAuthSessionPending(state, "antigravity") {
@@ -786,7 +785,7 @@ func (h *Handler) RequestAntigravityToken(c *gin.Context) {
 			}
 			if time.Now().After(deadline) {
 				log.Error("oauth flow timed out")
-				SetOAuthSessionError(state, "OAuth flow timed out")
+				SetOAuthSessionError(state, oauthTimeoutMessage)
 				return
 			}
 			if data, errReadFile := os.ReadFile(waitFile); errReadFile == nil {
@@ -1494,12 +1493,13 @@ func (h *Handler) writeCompletedOAuthStatus(c *gin.Context, state string, sessio
 		if adoptedAuth != nil {
 			nowUTC := time.Now().UTC()
 			resp["adopted"] = true
-			resp["recovery_stage"] = adoptedAuth.RecoveryStageAt(nowUTC)
+			recoveryStage := seatRecoveryStage(adoptedAuth, nowUTC)
+			resp["recovery_stage"] = recoveryStage
 			resp["renewal_state"] = adoptedAuth.RenewalStateAt(nowUTC)
 			resp["requires_sign_in"] = adoptedAuth.RequiresSignIn
 			resp["inference_verified"] = adoptedAuth.InferenceVerified
 			resp["renewal_verified"] = adoptedAuth.RenewalVerified
-			resp["quota_blocked"] = adoptedAuth.RecoveryStageAt(nowUTC) == coreauth.RecoveryStageQuotaBlocked
+			resp["quota_blocked"] = recoveryStage == coreauth.RecoveryStageQuotaBlocked
 		} else if session.Saved {
 			resp["adopted"] = false
 			resp["recovery_stage"] = coreauth.RecoveryStageCredentialSaved
