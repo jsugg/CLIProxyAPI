@@ -17,6 +17,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
@@ -106,8 +107,15 @@ func RequestLoggingMiddleware(logger logging.RequestLogger) gin.HandlerFunc {
 							return
 						}
 						if reserve > 0 {
+							status := clienterror.HTTPStatusFromErrorOr(errCapture, http.StatusInternalServerError)
+							entry := log.WithError(errCapture).WithFields(log.Fields{"request_id": requestInfo.RequestID, "path": path, "status": status})
+							if status == clienterror.StatusClientClosedRequest {
+								entry.Info("client left before its request body arrived")
+							} else {
+								entry.Warn("request body could not be read")
+							}
 							c.Header("Connection", "close")
-							c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "request body could not be captured"})
+							c.AbortWithStatusJSON(status, gin.H{"error": "request body could not be read"})
 							return
 						}
 					}
@@ -501,7 +509,7 @@ func captureRequestInfoBody(c *gin.Context, info *RequestInfo) error {
 	}
 	bodyBytes, err := io.ReadAll(c.Request.Body)
 	if err != nil {
-		return err
+		return clienterror.NewRequestBodyError(err, len(bodyBytes), c.Request.ContentLength)
 	}
 	c.Request.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
 	if info.captureRawBody {

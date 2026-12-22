@@ -13,6 +13,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -28,7 +29,11 @@ func ReadRequestBody(c *gin.Context) ([]byte, error) {
 	}
 	raw, err := c.GetRawData()
 	if err != nil {
-		return nil, err
+		length := int64(-1)
+		if c != nil && c.Request != nil {
+			length = c.Request.ContentLength
+		}
+		return nil, clienterror.NewRequestBodyError(err, len(raw), length)
 	}
 
 	encoding := ""
