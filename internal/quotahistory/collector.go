@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,6 +34,17 @@ type Status struct {
 	ConsecutiveFailures int        `json:"consecutive_failures"`
 	LastError           *string    `json:"last_error"`
 	Stale               bool       `json:"stale"`
+	// FailingAccounts lists accounts the last poll could not read. They do not
+	// make the poll fail while any other account was read.
+	FailingAccounts []FailingAccount `json:"failing_accounts"`
+}
+
+// FailingAccount names one unreadable account by its native index and a fixed code.
+type FailingAccount struct {
+	AuthIndex string    `json:"auth_index"`
+	Provider  string    `json:"provider"`
+	Code      string    `json:"code"`
+	Since     time.Time `json:"since"`
 }
 
 // Options permits deterministic clocks, scheduling, jitter and synthetic transports.
@@ -46,6 +58,8 @@ type Options struct {
 type retryState struct {
 	Failures int
 	Next     time.Time
+	Since    time.Time
+	Code     string
 }
 
 // Collector schedules only fixed, read-only management quota probes.
@@ -202,10 +216,11 @@ func (c *Collector) credentials(ctx context.Context) ([]credential, error) {
 				continue
 			}
 			idx := textValue(file.first("auth_index", "authIndex"))
+			cred := credential{Provider: provider, AuthIndex: idx, SignInRequired: string(file["requires_sign_in"]) == "true"}
 			if !safeIdentifier(idx) {
-				return nil, &operationError{Code: "credential_index_invalid"}
+				// The value may be private, so the account is reported without it.
+				cred.AuthIndex = ""
 			}
-			cred := credential{Provider: provider, AuthIndex: idx}
 			if provider == "codex" {
 				// v8 exposes already-sanitized claims, not the underlying OAuth token.
 				claims := decodeObject(file["id_token"])
@@ -312,6 +327,10 @@ func (c *Collector) retry(cred credential, err error, now time.Time) {
 	if errors.As(err, &operation) && operation.RetryAfter > delay {
 		delay = operation.RetryAfter
 	}
+	if state.Since.IsZero() {
+		state.Since = now
+	}
+	state.Code = err.Error()
 	jitter := c.opts.Jitter(delay / 10)
 	if jitter < 0 {
 		jitter = 0
@@ -424,6 +443,8 @@ func (c *Collector) Poll(ctx context.Context) error {
 		}
 	}
 	mappingRows := append([]Sample(nil), rows...)
+	var failing []FailingAccount
+	complete := make(map[string]bool)
 	if err == nil {
 		current := make(map[string]bool, len(credentials))
 		for _, cred := range credentials {
@@ -444,8 +465,18 @@ func (c *Collector) Poll(ctx context.Context) error {
 		var wg sync.WaitGroup
 		ready := make([]credential, 0, len(credentials))
 		for _, cred := range credentials {
-			if retry := c.retries[cred.Provider+":"+cred.AuthIndex]; retry.Next.After(now) {
-				row := unknownRow(cred, now, "backoff")
+			if cred.AuthIndex == "" {
+				results <- result{cred, nil, &operationError{Code: "credential_index_invalid"}}
+				continue
+			}
+			reason := ""
+			if cred.SignInRequired {
+				reason = "sign_in_required"
+			} else if c.retries[cred.Provider+":"+cred.AuthIndex].Next.After(now) {
+				reason = "backoff"
+			}
+			if reason != "" {
+				row := unknownRow(cred, now, reason)
 				id, quality, errIdentity := c.store.accountID(cred, now)
 				if errIdentity != nil {
 					results <- result{cred, nil, &operationError{Code: "storage_identity"}}
@@ -454,7 +485,7 @@ func (c *Collector) Poll(ctx context.Context) error {
 				row.IdentityQuality = quality
 				row.AccountID = id
 				row.SeriesID = c.store.ID("unknown", id)
-				results <- result{cred, []Sample{row}, &operationError{Code: "backoff"}}
+				results <- result{cred, []Sample{row}, &operationError{Code: reason}}
 				continue
 			}
 			ready = append(ready, cred)
@@ -475,20 +506,24 @@ func (c *Collector) Poll(ctx context.Context) error {
 		}()
 		go func() { wg.Wait(); close(results) }()
 		seen := make(map[string]int)
+		var firstFailure error
 		for result := range results {
 			// Preserve every alias mapping before collapsing its shared quota observation.
 			mappingRows = append(mappingRows, result.rows...)
+			if result.err == nil || result.err.Error() != "backoff" {
+				c.retry(result.cred, result.err, now)
+			}
 			if result.err != nil {
-				if err == nil {
-					err = result.err
+				if firstFailure == nil {
+					firstFailure = result.err
 				}
-				if result.err.Error() != "backoff" {
-					c.retry(result.cred, result.err, now)
-				}
-			} else {
-				c.retry(result.cred, nil, now)
+				state := c.retries[result.cred.Provider+":"+result.cred.AuthIndex]
+				failing = append(failing, FailingAccount{AuthIndex: result.cred.AuthIndex, Provider: result.cred.Provider, Code: state.Code, Since: state.Since})
 			}
 			for _, row := range result.rows {
+				if result.err == nil {
+					complete[row.AccountID] = true
+				}
 				key := row.AccountID + ":" + row.LimitID
 				if index, exists := seen[key]; exists {
 					previous := &rows[index]
@@ -505,6 +540,13 @@ func (c *Collector) Poll(ctx context.Context) error {
 				rows = append(rows, row)
 			}
 		}
+		// One unreadable account must not hide that the others were recorded.
+		if len(failing) == len(credentials) {
+			err = firstFailure
+		}
+		slices.SortFunc(failing, func(a, b FailingAccount) int {
+			return strings.Compare(a.Provider+":"+a.AuthIndex, b.Provider+":"+b.AuthIndex)
+		})
 	}
 	completed := c.opts.Now().UTC()
 	missing, errMissing := c.store.missingWindows(rows, completed)
@@ -512,7 +554,11 @@ func (c *Collector) Poll(ctx context.Context) error {
 		err = &operationError{Code: "storage_read"}
 	} else if len(missing) > 0 {
 		rows = append(rows, missing...)
-		if err == nil {
+		// A vanished window makes only its own account incomplete.
+		for _, row := range missing {
+			delete(complete, row.AccountID)
+		}
+		if err == nil && len(complete) == 0 {
 			err = &operationError{Code: "missing_window"}
 		}
 	}
@@ -521,6 +567,7 @@ func (c *Collector) Poll(ctx context.Context) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.status.FailingAccounts = failing
 	if len(rows) > 0 && (err == nil || err.Error() != "storage_write") {
 		last := rows[0].ObservedAt
 		for _, row := range rows {
@@ -551,6 +598,7 @@ func (c *Collector) Status() Status {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	status := c.status
+	status.FailingAccounts = append([]FailingAccount{}, c.status.FailingAccounts...)
 	status.Stale = status.LastSuccessAt == nil || c.opts.Now().Sub(*status.LastSuccessAt) > 3*PollInterval
 	return status
 }

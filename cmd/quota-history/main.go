@@ -65,11 +65,14 @@ func run(ctx context.Context, args []string) error {
 	var workers sync.WaitGroup
 	workers.Go(func() {
 		collector.Run(runCtx, func(status quotahistory.Status) {
-			entry := log.WithFields(log.Fields{"event": "quota_history_poll", "consecutive_failures": status.ConsecutiveFailures, "stale": status.Stale})
+			entry := log.WithFields(log.Fields{"event": "quota_history_poll", "consecutive_failures": status.ConsecutiveFailures, "stale": status.Stale, "failing_accounts": len(status.FailingAccounts)})
 			if status.LastError != nil {
 				entry.WithField("code", *status.LastError).Warn("quota history")
 			} else {
 				entry.Info("quota history")
+			}
+			for _, account := range status.FailingAccounts {
+				log.WithFields(log.Fields{"event": "quota_history_account_failing", "auth_index": account.AuthIndex, "provider": account.Provider, "code": account.Code, "since": account.Since.Format(time.RFC3339)}).Warn("quota history")
 			}
 		})
 	})
