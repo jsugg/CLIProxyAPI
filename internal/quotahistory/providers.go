@@ -17,6 +17,8 @@ type credential struct {
 	Account   string
 	Identity  string
 	Plan      string
+	// SignInRequired marks a dead sign-in; probing it only spends provider calls.
+	SignInRequired bool
 }
 
 type object map[string]json.RawMessage

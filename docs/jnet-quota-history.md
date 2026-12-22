@@ -16,7 +16,7 @@ collection succeeded. Never mount `/healthz` through Serve.
 `GET /v8/management/quota-history/capabilities` returns:
 
 ```json
-{"schema_version":1,"poll_interval_seconds":300,"retention_days":30,"providers":["claude","codex"],"max_query_days":30,"max_page_size":2000,"max_accounts":128,"max_samples":500000,"status":{"started_at":"2026-11-16T00:00:00Z","last_poll_at":null,"last_success_at":null,"last_sample_at":null,"consecutive_failures":0,"last_error":null,"stale":true}}
+{"schema_version":1,"poll_interval_seconds":300,"retention_days":30,"providers":["claude","codex"],"max_query_days":30,"max_page_size":2000,"max_accounts":128,"max_samples":500000,"status":{"started_at":"2026-11-16T00:00:00Z","last_poll_at":null,"last_success_at":null,"last_sample_at":null,"consecutive_failures":0,"last_error":null,"stale":true,"failing_accounts":[]}}
 ```
 
 `GET /v8/management/quota-history?provider=claude&from=RFC3339&to=RFC3339&limit=1000`
@@ -54,8 +54,14 @@ Percent per hour measures percentage points, not tokens or dollars. Forecasts
 are client estimates assuming the recent rate continues; no server forecast is
 provided. A reset change or dropped observations invalidates that estimate.
 
-Status timestamps are null until observed. `last_success_at` requires a complete
-poll with no probe failures. Staleness means no successful poll for 15 minutes.
+Status timestamps are null until observed. A poll succeeds when at least one
+account was read, so one bad account cannot hide that the others are recorded.
+`failing_accounts` lists each account the last poll could not read, with
+`auth_index`, `provider`, a fixed `code` and `since`. Accounts that need a new
+sign-in are listed as `sign_in_required` and not probed. `auth_index` is empty
+when the native index is invalid. `consecutive_failures` and `last_error` cover
+only polls where no account was read. Staleness means no successful poll for 15
+minutes.
 An empty successful poll does not imply any quota is available.
 Enumeration failures persist `unknown` / `enumeration_failed` account-wide gaps
 for up to 128 most-recent last-known identities. Their enabled roster is unknown.
