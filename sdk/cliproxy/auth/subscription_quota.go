@@ -481,7 +481,7 @@ func subscriptionQuotaToken(a *Auth) string {
 // subscriptionQuotaEligible excludes disabled credentials, API keys, forced
 // cooldowns, and failures a usage read cannot repair.
 func subscriptionQuotaEligible(a *Auth, now time.Time) bool {
-	if a == nil || a.Disabled || a.Status == StatusDisabled || a.RequiresSignIn || hasUnauthorizedAuthFailure(a) || (a.Provider != "claude" && a.Provider != "codex" && a.Provider != "copilot") || subscriptionQuotaToken(a) == "" || strings.TrimSpace(a.Attributes["api_key"]) != "" {
+	if a == nil || a.Disabled || a.Status == StatusDisabled || a.SignInExpired(now) || hasUnauthorizedAuthFailure(a) || (a.Provider != "claude" && a.Provider != "codex" && a.Provider != "copilot") || subscriptionQuotaToken(a) == "" || strings.TrimSpace(a.Attributes["api_key"]) != "" {
 		return false
 	}
 	return !a.credQuotaForceUntil.After(now) && !effectiveAuthForceUntil(a).After(now) && a.Attributes["base_url"] == ""
@@ -743,7 +743,7 @@ func (m *Manager) ReconcileCredentialQuotaObservation(ctx context.Context, base 
 	defer release()
 	m.mu.Lock()
 	a := m.auths[base.ID]
-	if a == nil || m.HomeEnabled() || a.Disabled || a.Status == StatusDisabled || a.RequiresSignIn || !SubscriptionObservationMatchesCredential(a, base) || !subscriptionCooldownSnapshotCurrent(a, base) {
+	if a == nil || m.HomeEnabled() || a.Disabled || a.Status == StatusDisabled || a.SignInExpired(now) || !SubscriptionObservationMatchesCredential(a, base) || !subscriptionCooldownSnapshotCurrent(a, base) {
 		m.mu.Unlock()
 		return false, ErrStaleSubscriptionObservation
 	}

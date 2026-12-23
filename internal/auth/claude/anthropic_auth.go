@@ -140,7 +140,9 @@ type tokenResponse struct {
 	RefreshToken string `json:"refresh_token"`
 	TokenType    string `json:"token_type"`
 	ExpiresIn    int    `json:"expires_in"`
-	Organization struct {
+	// Loosely typed: an unexpected value must not fail the decode and lose a rotated token.
+	RefreshTokenExpiresIn any `json:"refresh_token_expires_in"`
+	Organization          struct {
 		UUID string `json:"uuid"`
 		Name string `json:"name"`
 	} `json:"organization"`
@@ -470,6 +472,7 @@ func (o *ClaudeAuth) ExchangeCodeForTokens(ctx context.Context, code, state stri
 		OrganizationUUID: tokenResp.Organization.UUID,
 		OrganizationName: tokenResp.Organization.Name,
 		Expire:           time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
+		SignInExpiresAt:  signInExpiresAt(tokenResp.RefreshTokenExpiresIn, time.Now()),
 	}
 
 	// Replay the native login companion lookups and let the profile response win
@@ -615,6 +618,8 @@ func (o *ClaudeAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken
 		AccessToken:  tokenResp.AccessToken,
 		RefreshToken: tokenResp.RefreshToken,
 		Expire:       time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
+
+		SignInExpiresAt: signInExpiresAt(tokenResp.RefreshTokenExpiresIn, time.Now()),
 	}, nil
 }
 
@@ -638,6 +643,7 @@ func (o *ClaudeAuth) CreateTokenStorage(bundle *ClaudeAuthBundle) *ClaudeTokenSt
 		OrganizationName: bundle.TokenData.OrganizationName,
 		DeviceIDs:        append([]string(nil), bundle.DeviceIDs...),
 		Expire:           bundle.TokenData.Expire,
+		SignInExpiresAt:  bundle.TokenData.SignInExpiresAt,
 	}
 
 	return storage
@@ -713,4 +719,5 @@ func (o *ClaudeAuth) UpdateTokenStorage(storage *ClaudeTokenStorage, tokenData *
 		storage.OrganizationName = tokenData.OrganizationName
 	}
 	storage.Expire = tokenData.Expire
+	storage.SignInExpiresAt = EarlierSignInEnd(storage.SignInExpiresAt, tokenData.SignInExpiresAt)
 }

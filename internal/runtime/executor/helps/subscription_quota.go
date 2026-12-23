@@ -27,7 +27,7 @@ func SubscriptionQuotaAccountID(a *coreauth.Auth) string {
 // or generate tokens, and never follows a redirect with subscription credentials.
 // One Claude read carries usage, spend and reset grants for every consumer.
 func FetchSubscriptionQuota(ctx context.Context, cfg *config.Config, a *coreauth.Auth) ([]byte, error) {
-	if a == nil || (a.Provider != "claude" && a.Provider != "codex" && a.Provider != copilot.Provider) || a.Disabled || a.Status == coreauth.StatusDisabled || a.RequiresSignIn || strings.TrimSpace(a.Attributes["api_key"]) != "" || strings.TrimSpace(a.Attributes["base_url"]) != "" {
+	if a == nil || (a.Provider != "claude" && a.Provider != "codex" && a.Provider != copilot.Provider) || a.Disabled || a.Status == coreauth.StatusDisabled || a.SignInExpired(time.Now()) || strings.TrimSpace(a.Attributes["api_key"]) != "" || strings.TrimSpace(a.Attributes["base_url"]) != "" {
 		return nil, errors.New("subscription quota unsupported")
 	}
 	tokenKey := "access_token"

@@ -41,7 +41,7 @@ func (h *Handler) ObserveSubscriptionQuota(c *gin.Context) {
 		c.JSON(400, gin.H{"error": "credential_unavailable"})
 		return
 	}
-	if a.RequiresSignIn {
+	if a.SignInExpired(time.Now()) {
 		respondSignInRequired(c, a)
 		return
 	}
@@ -66,7 +66,7 @@ func (h *Handler) ObserveSubscriptionQuota(c *gin.Context) {
 		c.JSON(409, gin.H{"error": "credential_changed"})
 		return
 	}
-	if current.RequiresSignIn {
+	if current.RequiresSignIn && (err != nil || current.SignInExpired(time.Now())) {
 		respondSignInRequired(c, current)
 		return
 	}

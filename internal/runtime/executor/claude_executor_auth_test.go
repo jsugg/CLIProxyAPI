@@ -344,3 +344,18 @@ func TestClaudeExecutorPrepareRequestAuthEmptyAccountUUIDInProfileFallback(t *te
 		t.Fatal("ShouldPrepareRequestAuth() = true after identity was populated")
 	}
 }
+
+func TestClaudeRefreshKeepsTheSignInEnd(t *testing.T) {
+	const end = "2027-01-01T00:00:00Z"
+	auth := &cliproxyauth.Auth{Provider: "claude", Metadata: map[string]any{"refresh_token": "old", claudeauth.SignInExpiresAtMetadataKey: end}}
+	storeRefreshedClaudeTokens(auth, &claudeauth.ClaudeTokenData{RefreshToken: "new", SignInExpiresAt: "2027-02-01T00:00:00Z"})
+	if auth.Metadata["refresh_token"] != "new" || auth.Metadata[claudeauth.SignInExpiresAtMetadataKey] != end {
+		t.Fatalf("metadata = %v, want the rotated token and the original end", auth.Metadata)
+	}
+
+	unknown := &cliproxyauth.Auth{Provider: "claude"}
+	storeRefreshedClaudeTokens(unknown, &claudeauth.ClaudeTokenData{RefreshToken: "new", SignInExpiresAt: end})
+	if _, exists := unknown.Metadata[claudeauth.SignInExpiresAtMetadataKey]; exists {
+		t.Fatal("a refresh introduced a sign-in end no sign-in reported")
+	}
+}

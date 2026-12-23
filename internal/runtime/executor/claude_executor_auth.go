@@ -166,6 +166,11 @@ func (e *ClaudeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (
 	if err != nil {
 		return nil, err
 	}
+	storeRefreshedClaudeTokens(auth, td)
+	return auth, nil
+}
+
+func storeRefreshedClaudeTokens(auth *cliproxyauth.Auth, td *claudeauth.ClaudeTokenData) {
 	claudeauth.EnsureMetadataMap(&auth.Metadata)
 	claudeauth.StoreMetadataValue(&auth.Metadata, "access_token", td.AccessToken)
 	claudeauth.StoreMetadataString(&auth.Metadata, "refresh_token", td.RefreshToken)
@@ -176,7 +181,8 @@ func (e *ClaudeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (
 	claudeauth.StoreMetadataString(&auth.Metadata, "organization_uuid", td.OrganizationUUID)
 	claudeauth.StoreMetadataString(&auth.Metadata, "organization_name", td.OrganizationName)
 	claudeauth.StoreMetadataValue(&auth.Metadata, "expired", td.Expire)
+	claudeauth.StoreMetadataString(&auth.Metadata, claudeauth.SignInExpiresAtMetadataKey, claudeauth.EarlierSignInEnd(
+		claudeauth.ReadMetadataString(&auth.Metadata, claudeauth.SignInExpiresAtMetadataKey), td.SignInExpiresAt))
 	claudeauth.StoreMetadataValue(&auth.Metadata, "type", "claude")
 	claudeauth.StoreMetadataValue(&auth.Metadata, "last_refresh", time.Now().Format(time.RFC3339))
-	return auth, nil
 }
