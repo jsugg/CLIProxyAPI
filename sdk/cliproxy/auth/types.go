@@ -1497,6 +1497,12 @@ func (a *Auth) RenewalStateAt(now time.Time) string {
 	return RenewalStateAwaitingFirstRenewal
 }
 
+// SignInExpired reports whether nothing but a new sign-in makes the credential
+// work. A refused renewal alone leaves its access token usable until it expires.
+func (a *Auth) SignInExpired(now time.Time) bool {
+	return a.RenewalStateAt(now) == RenewalStateExpiredSignInRequired
+}
+
 // SignInRequiredSince returns when the credential stopped being renewable, or
 // zero when no sign-in is needed. Failure times are not persisted, so an access
 // token that expired without a renewal bounds the answer after a restart.

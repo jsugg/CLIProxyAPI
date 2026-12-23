@@ -260,6 +260,7 @@ func TestSignInRequiredIsExplicit(t *testing.T) {
 	dead := a.Clone()
 	dead.RequiresSignIn, dead.RenewalEventAt = true, since
 	dead.RefreshError = &coreauth.Error{Code: "invalid_grant", Message: "invalid_grant", HTTPStatus: 400}
+	dead.Metadata["expired"] = time.Now().Add(-time.Minute).Format(time.RFC3339)
 	if entry := h.buildAuthFileEntryLocked(func() *coreauth.Auth {
 		d := dead.Clone()
 		d.Attributes = map[string]string{"runtime_only": "true"}
@@ -275,5 +276,38 @@ func TestSignInRequiredIsExplicit(t *testing.T) {
 	code, body := postManagement(t, h.ObserveSubscriptionQuota, up, map[string]any{"auth_index": a.EnsureIndex()})
 	if code != 400 || body["error"] != "sign_in_required" || up.calls.Load() != 0 {
 		t.Fatalf("dead credential = %d %v after %d reads", code, body, up.calls.Load())
+	}
+}
+
+func TestRefusedRenewalKeepsQuotaReadableWhileAccessWorks(t *testing.T) {
+	read := func(status int) (int, map[string]any) {
+		h, m, a := usageHandler(t, "claude")
+		refused := a.Clone()
+		refused.RequiresSignIn, refused.RenewalEventAt = true, time.Now()
+		refused.RefreshError = &coreauth.Error{Code: "invalid_grant", Message: "invalid_grant", HTTPStatus: 400}
+		m.Remove(context.Background(), a.ID)
+		if _, err := m.Register(context.Background(), refused); err != nil {
+			t.Fatal(err)
+		}
+		up := &usageUpstream{answer: func(*http.Request) (int, http.Header, string) { return status, nil, claudeUsage(1) }}
+		return postManagement(t, h.ObserveSubscriptionQuota, up, map[string]any{"auth_index": a.EnsureIndex()})
+	}
+	if code, body := read(200); code != 200 || body["quota"] == nil || body["reset_grants"] == nil {
+		t.Fatalf("working access token = %d %v, want quota and resets", code, body)
+	}
+	if code, body := read(401); code != 400 || body["error"] != "sign_in_required" {
+		t.Fatalf("rejected access token = %d %v, want sign_in_required", code, body)
+	}
+}
+
+func TestSignInEndIsListed(t *testing.T) {
+	h, _, a := usageHandler(t, "claude")
+	a.Attributes = map[string]string{"runtime_only": "true"}
+	if entry := h.buildAuthFileEntryLocked(a, authFileQuotaContext{v8: true}); entry["sign_in_expires_at"] != nil {
+		t.Fatalf("sign_in_expires_at = %v without a known end", entry["sign_in_expires_at"])
+	}
+	a.Metadata["sign_in_expires_at"] = "2027-01-01T00:00:00-03:00"
+	if entry := h.buildAuthFileEntryLocked(a, authFileQuotaContext{v8: true}); entry["sign_in_expires_at"] != "2027-01-01T03:00:00Z" {
+		t.Fatalf("sign_in_expires_at = %v", entry["sign_in_expires_at"])
 	}
 }
