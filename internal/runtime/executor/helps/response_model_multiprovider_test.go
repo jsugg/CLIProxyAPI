@@ -267,6 +267,30 @@ func TestUsageReporterMultiProviderSubstitutionWarning(t *testing.T) {
 	}
 }
 
+func TestAntigravityLevelNameWarning(t *testing.T) {
+	for _, tt := range []struct {
+		name, provider, requested, served string
+		warnings                          int
+	}{
+		{"level left out of the served name", "antigravity", "gemini-4-neon-xhigh", "gemini-4-neon", 0},
+		{"level left out, prefixed request", "antigravity", "antigravity/gemini-4-neon-high", "gemini-4-neon", 0},
+		{"another variant", "antigravity", "gemini-4-neon-xhigh", "gemini-4-neon-s", 1},
+		{"another level", "antigravity", "gemini-4-neon-xhigh", "gemini-4-neon-low", 1},
+		{"dropped part is not a level", "antigravity", "gemini-3.1-flash-lite", "gemini-3.1-flash", 1},
+		{"another provider", "codex", "gpt-5.1-codex-max", "gpt-5.1-codex", 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			hook := setupResponseModelLoggerHook(t)
+			reporter := newMultiProviderTestReporter(context.Background(), tt.provider, tt.requested, nil)
+			reporter.SetResponseModel(tt.served)
+			reporter.Publish(context.Background(), usage.Detail{InputTokens: 10, OutputTokens: 20})
+			if got := substitutionWarnings(hook); len(got) != tt.warnings {
+				t.Fatalf("got %d warnings, want %d: %v", len(got), tt.warnings, got)
+			}
+		})
+	}
+}
+
 func TestStreamUsageBufferMultiProviderResponseModelPropagation(t *testing.T) {
 	// OpenAI stream
 	var openAIBuffer StreamUsageBuffer

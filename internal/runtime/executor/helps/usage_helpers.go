@@ -362,11 +362,26 @@ func (r *UsageReporter) warnModelSubstitution(ctx context.Context) {
 	if r.model != "" && !IsModelSubstituted(r.model, served) {
 		return
 	}
+	if strings.EqualFold(r.provider, "antigravity") && !IsModelSubstituted(withoutLevelName(expectedModel), served) {
+		return
+	}
 	providerName := strings.TrimSpace(r.provider)
 	if providerName == "" {
 		providerName = "unknown"
 	}
 	LogWithRequestID(ctx).Warnf("%s executor: upstream served model %q for requested model %q (auth_index=%s)", providerName, served, r.model, r.authIndexForLog())
+}
+
+// withoutLevelName drops the thinking level that ends an Antigravity variant's name
+// (gemini-4-neon-xhigh); the upstream reports such a variant without it.
+func withoutLevelName(model string) string {
+	model = normalizeModelName(model)
+	if idx := strings.LastIndex(model, "-"); idx > 0 {
+		if _, isLevel := thinking.ParseLevelSuffix(model[idx+1:]); isLevel {
+			return model[:idx]
+		}
+	}
+	return model
 }
 
 // authIndexForLog labels the credential without exposing its file name or account.
